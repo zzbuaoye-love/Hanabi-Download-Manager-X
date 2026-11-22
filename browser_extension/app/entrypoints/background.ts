@@ -23,11 +23,13 @@ import {
 
 const HEARTBEAT_ALARM = 'hanabi-connection-heartbeat';
 const DESKTOP_REQUEST_TIMEOUT = 3000;
-const DESKTOP_HEALTH_REQUEST_TIMEOUT = 750;
+const DESKTOP_HEALTH_REQUEST_TIMEOUT = 650;
 const CONNECTED_CHECK_CACHE_TTL = 30 * 1000;
 const DISCONNECTED_CHECK_CACHE_TTL = 30 * 1000;
 const HEARTBEAT_MIN_INTERVAL = 3 * 60 * 1000;
 const HEARTBEAT_ALARM_INTERVAL_MINUTES = 3;
+const NEARBY_SCAN_PORT_RANGE = 3;
+const PORT_SCAN_CONCURRENCY = 4;
 const HEADER_SNAPSHOT_TTL = 45 * 1000;
 const HEADER_SNAPSHOT_LIMIT = 80;
 const MAX_HEADER_VALUE_LENGTH = 8192;
@@ -35,6 +37,8 @@ const MAX_HEADER_TOTAL_CHARS = 24 * 1024;
 const NOTIFICATION_DEDUP_TTL = 4000;
 const AUTO_HANDOFF_DEDUP_TTL = 4000;
 const AUTO_HANDOFF_ID_DEDUP_TTL = 6000;
+const PRUNE_INTERVAL = 10 * 1000;
+
 const CAPTURED_HEADER_NAMES = new Set([
   'accept',
   'accept-language',
@@ -43,13 +47,18 @@ const CAPTURED_HEADER_NAMES = new Set([
   'referer',
   'user-agent',
 ]);
+
+// Exclude 'other' (favicons, prefetches, pings, CSP reports, SW fetches) to avoid
+// unnecessary network-service IPC traffic from background tabs.
 const HEADER_CAPTURE_FILTER = {
   urls: ['http://*/*', 'https://*/*'],
-  types: ['main_frame', 'sub_frame', 'object', 'other'],
+  types: ['main_frame', 'sub_frame', 'object'],
 } satisfies Parameters<
   typeof browser.webRequest.onSendHeaders.addListener
 >[1];
+
 type PortScanMode = 'primary' | 'nearby' | 'full';
+
 const MENU_IDS = {
   link: 'hanabi-send-link',
   image: 'hanabi-send-image',
@@ -57,7 +66,9 @@ const MENU_IDS = {
   video: 'hanabi-send-video',
   page: 'hanabi-send-page',
 } as const;
+
 let initializePromise: Promise<void> | null = null;
+let hydratePromise: Promise<void> | null = null;
 let contextMenuSyncPromise: Promise<void> = Promise.resolve();
 let connectionCheckPromise: Promise<boolean> | null = null;
 let lastConnectionCheck:
@@ -69,11 +80,13 @@ let lastConnectionCheck:
 let lastHeartbeatAt = 0;
 let lastPersistedConnectionStatus: boolean | null = null;
 let lastPersistedPopupLocale: string | null = null;
+let lastAppliedBadgeKey: string | null = null;
 let lastDesktopHandoffPolicy: DesktopHandoffPolicy = {
   mode: 'smart',
   smallFileThreshold: DEFAULT_BROWSER_SMALL_FILE_THRESHOLD,
 };
 let headerCaptureEnabled = false;
+let lastPruneTime = 0;
 
 type HeaderRecord = Record<string, string>;
 type HeaderSnapshot = {
@@ -121,6 +134,12 @@ type ConnectionCheckOptions = {
   portScan?: PortScanMode;
 };
 
+type FetchDesktopOptions = {
+  preferredPort?: number;
+  portScan?: PortScanMode;
+  timeoutMs?: number;
+};
+
 type DesktopHandoffPolicy = {
   mode: BrowserDownloadHandlingMode;
   smallFileThreshold: number;
@@ -133,7 +152,6 @@ const sessionId = `${browserKind}-${browser.runtime.id}-${Date.now()}-${Math.ran
   .slice(2)}`;
 
 const headerSnapshotsByUrl = new Map<string, HeaderSnapshot>();
-const requestHeadersByRequestId = new Map<string, HeaderSnapshot>();
 const recentNotifications = new Map<string, number>();
 const recentAutomaticHandoffs = new Map<string, number>();
 const recentAutomaticDownloadIds = new Map<string, number>();
@@ -155,6 +173,13 @@ function buildAutomaticHandoffSignature(downloadItem: Record<string, any>) {
 
 function dedupePorts(ports: Array<number | undefined>) {
   return [...new Set(ports.map((port) => normalizeDesktopServicePort(port)))];
+}
+
+function orderPortsByDistance(ports: number[], center: number) {
+  return [...ports].sort((a, b) => {
+    const diff = Math.abs(a - center) - Math.abs(b - center);
+    return diff !== 0 ? diff : a - b;
+  });
 }
 
 async function getStoredDesktopServicePort() {
@@ -186,12 +211,18 @@ async function persistDesktopServicePort(port: number) {
   return normalizedPort;
 }
 
-async function resolveDesktopServicePorts(preferredPort?: number) {
+async function resolveDesktopServicePorts(
+  preferredPort?: number,
+  scanMode: PortScanMode = 'primary',
+): Promise<{ primaryPorts: number[]; scanPorts: number[] }> {
   const mode = await getPortMode();
 
   // 'fixed' mode: always use the compiled default bridge port only
   if (mode === 'fixed') {
-    return dedupePorts([DEFAULT_DESKTOP_SERVICE_PORT]);
+    return {
+      primaryPorts: dedupePorts([DEFAULT_DESKTOP_SERVICE_PORT]),
+      scanPorts: [],
+    };
   }
 
   const storedPort =
@@ -201,59 +232,142 @@ async function resolveDesktopServicePorts(preferredPort?: number) {
 
   // 'manual' mode: only try the user-specified stored port, no fallback probing
   if (mode === 'manual') {
-    return dedupePorts([storedPort]);
+    return {
+      primaryPorts: dedupePorts([storedPort]),
+      scanPorts: [],
+    };
   }
 
-  // 'auto' mode: try stored port first, then the default, then scan nearby ports
+  // 'auto' mode: always try stored port and default port first.
   const primaryPorts = dedupePorts([storedPort, DEFAULT_DESKTOP_SERVICE_PORT]);
-  const scanPorts = getAutoDiscoveryCandidatePorts(primaryPorts);
-  return [...primaryPorts, ...scanPorts];
+  if (scanMode === 'primary') {
+    return { primaryPorts, scanPorts: [] };
+  }
+
+  const allScanPorts = orderPortsByDistance(
+    getAutoDiscoveryCandidatePorts(primaryPorts),
+    DEFAULT_DESKTOP_SERVICE_PORT,
+  );
+  if (scanMode === 'nearby') {
+    return {
+      primaryPorts,
+      scanPorts: allScanPorts.filter(
+        (port) => Math.abs(port - DEFAULT_DESKTOP_SERVICE_PORT) <= NEARBY_SCAN_PORT_RANGE,
+      ),
+    };
+  }
+
+  return { primaryPorts, scanPorts: allScanPorts };
+}
+
+async function fetchSinglePortJson<T extends DesktopBridgeResponse>(
+  candidatePort: number,
+  path: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): Promise<{ data: T; port: number }> {
+  const controller = new AbortController();
+  const abortFromExternal = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', abortFromExternal, { once: true });
+    }
+  }
+
+  const timeoutId = setTimeout(() => {
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const response = await fetch(
+      `${getHanabiDesktopServiceUrl(candidatePort)}${path}`,
+      {
+        ...init,
+        signal: controller.signal,
+      },
+    );
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    const data = (await response.json()) as T;
+    const resolvedPort = normalizeDesktopServicePort(
+      data.api_port ?? candidatePort,
+    );
+
+    return {
+      data,
+      port: resolvedPort,
+    };
+  } finally {
+    clearTimeout(timeoutId);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', abortFromExternal);
+    }
+  }
 }
 
 async function fetchDesktopJson<T extends DesktopBridgeResponse>(
   path: string,
   init?: RequestInit,
-  preferredPort?: number,
+  options: FetchDesktopOptions = {},
 ) {
-  const candidatePorts = await resolveDesktopServicePorts(preferredPort);
+  const scanMode = options.portScan ?? 'primary';
+  const timeoutMs = options.timeoutMs ?? DESKTOP_REQUEST_TIMEOUT;
+  const { primaryPorts, scanPorts } = await resolveDesktopServicePorts(
+    options.preferredPort,
+    scanMode,
+  );
+  const firstPrimaryPort = primaryPorts[0];
   let lastError: unknown = null;
 
-  for (const candidatePort of candidatePorts) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => {
-      controller.abort();
-    }, DESKTOP_REQUEST_TIMEOUT);
-
+  for (const candidatePort of primaryPorts) {
     try {
-      const response = await fetch(
-        `${getHanabiDesktopServiceUrl(candidatePort)}${path}`,
-        {
-          ...init,
-          signal: controller.signal,
-        },
+      const result = await fetchSinglePortJson<T>(
+        candidatePort,
+        path,
+        init,
+        timeoutMs,
       );
-      if (!response.ok) {
-        lastError = new Error(`HTTP ${response.status}`);
-        continue;
+      if (result.port !== candidatePort || result.port !== firstPrimaryPort) {
+        await persistDesktopServicePort(result.port);
       }
-
-      const data = (await response.json()) as T;
-      const resolvedPort = normalizeDesktopServicePort(
-        data.api_port ?? candidatePort,
-      );
-
-      if (resolvedPort !== candidatePort || resolvedPort !== candidatePorts[0]) {
-        await persistDesktopServicePort(resolvedPort);
-      }
-
-      return {
-        data,
-        port: resolvedPort,
-      };
+      return result;
     } catch (error) {
       lastError = error;
-    } finally {
-      clearTimeout(timeoutId);
+    }
+  }
+
+  // Probe fallback ports in small parallel batches and abort siblings on first hit.
+  const scanTimeoutMs = Math.min(timeoutMs, DESKTOP_HEALTH_REQUEST_TIMEOUT);
+  for (let i = 0; i < scanPorts.length; i += PORT_SCAN_CONCURRENCY) {
+    const batch = scanPorts.slice(i, i + PORT_SCAN_CONCURRENCY);
+    const batchAbort = new AbortController();
+
+    try {
+      const result = await Promise.any(
+        batch.map(async (candidatePort) => {
+          const hit = await fetchSinglePortJson<T>(
+            candidatePort,
+            path,
+            init,
+            scanTimeoutMs,
+            batchAbort.signal,
+          );
+          batchAbort.abort();
+          return hit;
+        }),
+      );
+
+      if (result.port !== firstPrimaryPort) {
+        await persistDesktopServicePort(result.port);
+      }
+      return result;
+    } catch (error) {
+      lastError = error;
     }
   }
 
@@ -262,6 +376,10 @@ async function fetchDesktopJson<T extends DesktopBridgeResponse>(
 
 function isSupportedUrl(url: string | undefined | null) {
   return typeof url === 'string' && /^https?:\/\//i.test(url);
+}
+
+function isLoopbackUrl(url: string) {
+  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(url);
 }
 
 function normalizeUrl(url: string | undefined | null) {
@@ -320,32 +438,36 @@ function inferPageFilename(url: string, title: string) {
   return `${inferFilenameFromUrl(url, 'page')}.html`;
 }
 
-function normalizeHeaders(headers: Array<{ name?: string; value?: string }> | undefined) {
+function normalizeHeaders(
+  headers: Array<{ name?: string; value?: string }> | undefined,
+) {
   const result: HeaderRecord = {};
+  let totalChars = 0;
 
   for (const header of headers ?? []) {
     const name = String(header.name ?? '').trim().toLowerCase();
-    if (!name) {
+    if (!name || !CAPTURED_HEADER_NAMES.has(name)) {
       continue;
     }
 
     const value = String(header.value ?? '').trim();
-    if (!value) {
+    if (!value || value.length > MAX_HEADER_VALUE_LENGTH) {
+      continue;
+    }
+
+    const entryChars = name.length + value.length;
+    if (totalChars + entryChars > MAX_HEADER_TOTAL_CHARS) {
       continue;
     }
 
     result[name] = value;
+    totalChars += entryChars;
   }
 
   return result;
 }
 
-let lastPruneTime = 0;
-const PRUNE_INTERVAL = 10000; // 10 seconds
-
-function pruneHeaderSnapshots() {
-  const now = Date.now();
-
+function pruneHeaderSnapshots(now = Date.now()) {
   if (now - lastPruneTime > PRUNE_INTERVAL) {
     for (const [url, snapshot] of headerSnapshotsByUrl) {
       if (now - snapshot.capturedAt > HEADER_SNAPSHOT_TTL) {
@@ -374,12 +496,15 @@ function rememberHeaderSnapshot(
     return;
   }
 
+  const now = Date.now();
+  // Refresh insertion order for LRU eviction.
+  headerSnapshotsByUrl.delete(normalizedUrl);
   headerSnapshotsByUrl.set(normalizedUrl, {
     headers,
-    capturedAt: Date.now(),
+    capturedAt: now,
     supportsRange,
   });
-  pruneHeaderSnapshots();
+  pruneHeaderSnapshots(now);
 }
 
 function resolveHeadersForUrl(url: string) {
@@ -406,7 +531,8 @@ function resolveHeadersForUrl(url: string) {
 
 async function getDisableState() {
   const values = await browser.storage.local.get({
-    [STORAGE_KEYS.shouldDisableExtension]: STORAGE_DEFAULTS[STORAGE_KEYS.shouldDisableExtension],
+    [STORAGE_KEYS.shouldDisableExtension]:
+      STORAGE_DEFAULTS[STORAGE_KEYS.shouldDisableExtension],
   });
 
   return values[STORAGE_KEYS.shouldDisableExtension] === true;
@@ -423,10 +549,100 @@ async function getAutomaticHandoffState() {
 
 async function shouldShowNotifications() {
   const values = await browser.storage.local.get({
-    [STORAGE_KEYS.showNotifications]: STORAGE_DEFAULTS[STORAGE_KEYS.showNotifications],
+    [STORAGE_KEYS.showNotifications]:
+      STORAGE_DEFAULTS[STORAGE_KEYS.showNotifications],
   });
 
   return values[STORAGE_KEYS.showNotifications] !== false;
+}
+
+function handleRequestHeaders(details: Record<string, any>) {
+  const url = typeof details.url === 'string' ? details.url : '';
+  if (!url || isLoopbackUrl(url)) {
+    return;
+  }
+
+  const requestHeaders = details.requestHeaders as
+    | Array<{ name?: string; value?: string }>
+    | undefined;
+  const headers = normalizeHeaders(requestHeaders);
+  let supportsRange = false;
+  for (const header of requestHeaders ?? []) {
+    if (String(header.name ?? '').toLowerCase() === 'range') {
+      supportsRange = true;
+      break;
+    }
+  }
+
+  if (!supportsRange && Object.keys(headers).length === 0) {
+    return;
+  }
+
+  rememberHeaderSnapshot(url, headers, supportsRange);
+}
+
+const onSendHeadersListener = (details: Record<string, any>) => {
+  handleRequestHeaders(details);
+};
+
+async function syncHeaderCaptureListener(override?: {
+  disabled?: boolean;
+  automaticHandoff?: boolean;
+  connected?: boolean;
+}) {
+  let disabled = override?.disabled;
+  let automaticHandoff = override?.automaticHandoff;
+  let connected = override?.connected;
+
+  if (
+    disabled === undefined ||
+    automaticHandoff === undefined ||
+    connected === undefined
+  ) {
+    const values = await browser.storage.local.get({
+      [STORAGE_KEYS.shouldDisableExtension]:
+        STORAGE_DEFAULTS[STORAGE_KEYS.shouldDisableExtension],
+      [STORAGE_KEYS.enableAutomaticHandoff]:
+        STORAGE_DEFAULTS[STORAGE_KEYS.enableAutomaticHandoff],
+      [STORAGE_KEYS.isConnected]: STORAGE_DEFAULTS[STORAGE_KEYS.isConnected],
+    });
+
+    disabled ??= values[STORAGE_KEYS.shouldDisableExtension] === true;
+    automaticHandoff ??= values[STORAGE_KEYS.enableAutomaticHandoff] !== false;
+    connected ??= values[STORAGE_KEYS.isConnected] === true;
+  }
+
+  const shouldEnable = !disabled && automaticHandoff && connected;
+  if (shouldEnable === headerCaptureEnabled) {
+    return;
+  }
+
+  if (shouldEnable) {
+    try {
+      browser.webRequest.onSendHeaders.addListener(
+        onSendHeadersListener as Parameters<
+          typeof browser.webRequest.onSendHeaders.addListener
+        >[0],
+        HEADER_CAPTURE_FILTER,
+        getOnSendHeadersExtraInfoSpec(),
+      );
+      headerCaptureEnabled = true;
+    } catch (error) {
+      console.warn('Failed to attach webRequest listener', error);
+    }
+  } else {
+    try {
+      browser.webRequest.onSendHeaders.removeListener(
+        onSendHeadersListener as Parameters<
+          typeof browser.webRequest.onSendHeaders.removeListener
+        >[0],
+      );
+    } catch (error) {
+      console.warn('Failed to detach webRequest listener', error);
+    }
+    headerCaptureEnabled = false;
+    headerSnapshotsByUrl.clear();
+  }
 }
 
 async function syncConnectionBadge() {
@@ -436,12 +652,19 @@ async function syncConnectionBadge() {
       STORAGE_DEFAULTS[STORAGE_KEYS.showConnectionBadge],
   });
 
-  if (values[STORAGE_KEYS.showConnectionBadge] === false) {
+  const showBadge = values[STORAGE_KEYS.showConnectionBadge] !== false;
+  const connected = values[STORAGE_KEYS.isConnected] === true;
+  const badgeKey = `${showBadge}:${connected}`;
+  if (lastAppliedBadgeKey === badgeKey) {
+    return;
+  }
+
+  lastAppliedBadgeKey = badgeKey;
+  if (!showBadge) {
     await browser.action.setBadgeText({ text: '' });
     return;
   }
 
-  const connected = values[STORAGE_KEYS.isConnected] === true;
   await browser.action.setBadgeBackgroundColor({
     color: connected ? '#6CCB5F' : '#FF6B6B',
   });
@@ -450,6 +673,7 @@ async function syncConnectionBadge() {
 
 async function updateConnectionStatus(connected: boolean) {
   if (lastPersistedConnectionStatus === connected) {
+    await syncHeaderCaptureListener({ connected });
     return;
   }
 
@@ -458,6 +682,7 @@ async function updateConnectionStatus(connected: boolean) {
     [STORAGE_KEYS.isConnected]: connected,
   });
   await syncConnectionBadge();
+  await syncHeaderCaptureListener({ connected });
 }
 
 async function persistPopupLocale(locale: string | undefined) {
@@ -505,25 +730,33 @@ function getDeviceInfo() {
   };
 }
 
-async function sendDesktopHeartbeat() {
-  return fetchDesktopJson<HeartbeatResponse>('/stats/heartbeat', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      session_id: sessionId,
-      device_fingerprint: `${browserKind}:${browser.runtime.id}`,
-      device_info: getDeviceInfo(),
-    }),
-  });
+async function sendDesktopHeartbeat(preferredPort?: number) {
+  return fetchDesktopJson<HeartbeatResponse>(
+    '/stats/heartbeat',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: sessionId,
+        device_fingerprint: `${browserKind}:${browser.runtime.id}`,
+        device_info: getDeviceInfo(),
+      }),
+    },
+    {
+      preferredPort,
+      portScan: 'primary',
+      timeoutMs: DESKTOP_REQUEST_TIMEOUT,
+    },
+  );
 }
 
-async function maybeSendDesktopHeartbeat(force = false) {
+async function maybeSendDesktopHeartbeat(preferredPort?: number, force = false) {
   const now = Date.now();
   if (!force && now - lastHeartbeatAt < HEARTBEAT_MIN_INTERVAL) {
     return;
   }
 
-  await sendDesktopHeartbeat();
+  await sendDesktopHeartbeat(preferredPort);
   lastHeartbeatAt = Date.now();
 }
 
@@ -544,24 +777,32 @@ async function checkConnection(options: ConnectionCheckOptions = {}) {
     return connectionCheckPromise;
   }
 
+  const portScan = options.portScan ?? 'primary';
+
   connectionCheckPromise = (async () => {
     const checkedAt = Date.now();
 
     try {
-      const { data } = await fetchDesktopJson<DesktopHealthResponse>('/health');
+      const { data, port } = await fetchDesktopJson<DesktopHealthResponse>(
+        '/health',
+        undefined,
+        {
+          portScan,
+          timeoutMs: DESKTOP_HEALTH_REQUEST_TIMEOUT,
+        },
+      );
       const connected = data.status === 'ok';
       lastConnectionCheck = { checkedAt, connected };
       if (connected) {
         rememberDesktopHandoffPolicy(data);
       }
       if (connected && options.sendHeartbeat) {
-        await maybeSendDesktopHeartbeat();
+        await maybeSendDesktopHeartbeat(port);
       }
       await updateConnectionStatus(connected);
       await persistPopupLocale(data.locale);
       return connected;
-    } catch (error) {
-      console.warn('Connection check failed', error);
+    } catch {
       lastConnectionCheck = { checkedAt, connected: false };
       await updateConnectionStatus(false);
       return false;
@@ -574,7 +815,10 @@ async function checkConnection(options: ConnectionCheckOptions = {}) {
 }
 
 async function getConnectionSnapshot() {
-  const connected = await checkConnection({ force: true }).catch(() => false);
+  const connected = await checkConnection({
+    force: true,
+    portScan: 'full',
+  }).catch(() => false);
   const desktopServicePort = await getStoredDesktopServicePort();
   const values = await browser.storage.local.get({
     [STORAGE_KEYS.popupLocale]: STORAGE_DEFAULTS[STORAGE_KEYS.popupLocale],
@@ -631,7 +875,7 @@ function buildPayloadFromHeaders(
     url,
     filename: sanitizeFilename(filename) || inferFilenameFromUrl(url),
     referer: normalizedReferer,
-    user_agent: headers['user-agent'] ?? '',
+    user_agent: headers['user-agent'] ?? globalThis.navigator?.userAgent ?? '',
     cookies: headers.cookie ?? '',
     headers,
     from_browser: true,
@@ -716,7 +960,7 @@ async function sendDownloadToHanabi(
   void _notifyOnSuccess;
 
   if (!options.skipConnectionCheck) {
-    const connected = await checkConnection();
+    const connected = await checkConnection({ portScan: 'primary' });
     if (!connected) {
       await createNotification('Hanabi desktop client is disconnected.');
       return { success: false, error: 'disconnected' };
@@ -724,23 +968,34 @@ async function sendDownloadToHanabi(
   }
 
   try {
-    const { data } = await fetchDesktopJson<DesktopBridgeResponse & {
-      success?: boolean;
-      error?: string;
-    }>('/download/add', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
+    const { data } = await fetchDesktopJson<
+      DesktopBridgeResponse & {
+        success?: boolean;
+        error?: string;
+      }
+    >(
+      '/download/add',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
       },
-      body: JSON.stringify(payload),
-    });
+      {
+        portScan: 'primary',
+        timeoutMs: DESKTOP_REQUEST_TIMEOUT,
+      },
+    );
     if (data.success) {
       // Suppress success toast to avoid duplicate Windows notifications
       // under repeated browser download event emissions.
       return { success: true };
     }
 
-    await createNotification(`Failed to add download: ${data.error ?? 'Unknown error'}`);
+    await createNotification(
+      `Failed to add download: ${data.error ?? 'Unknown error'}`,
+    );
     return { success: false, error: data.error ?? 'unknown_error' };
   } catch (error) {
     await createNotification(`Error sending download: ${String(error)}`);
@@ -765,11 +1020,24 @@ function shouldHandleAutomaticDownload(
     return false;
   }
 
-  if (downloadItem.byExtensionId && downloadItem.byExtensionId === browser.runtime.id) {
+  if (
+    downloadItem.byExtensionId &&
+    downloadItem.byExtensionId === browser.runtime.id
+  ) {
     return false;
   }
 
   return true;
+}
+
+async function getCookieHeader(url: string) {
+  try {
+    const cookies = await browser.cookies.getAll({ url });
+    return cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join('; ');
+  } catch (error) {
+    console.warn('Failed to read cookies', error);
+    return '';
+  }
 }
 
 async function handoffAutomaticDownload(
@@ -797,10 +1065,19 @@ async function handoffAutomaticDownload(
   recentAutomaticHandoffs.set(handoffSignature, now + AUTO_HANDOFF_DEDUP_TTL);
 
   const disabled = await getDisableState();
+  if (disabled) {
+    return;
+  }
+
+  const automaticHandoffEnabled = await getAutomaticHandoffState();
+  if (!automaticHandoffEnabled) {
+    return;
+  }
+
   const connected = await checkConnection({
     force: lastConnectionCheck?.connected === true,
+    portScan: 'primary',
   });
-  const automaticHandoffEnabled = await getAutomaticHandoffState();
   if (
     !shouldHandleAutomaticDownload(
       downloadItem,
@@ -824,10 +1101,21 @@ async function handoffAutomaticDownload(
       downloadItem.id ? `download-${downloadItem.id}` : 'download',
     );
   const resolved = resolveHeadersForUrl(downloadUrl);
-  const headers = resolved.headers;
+  const headers: HeaderRecord = { ...resolved.headers };
 
   if (!headers.referer && downloadItem.referrer) {
     headers.referer = downloadItem.referrer;
+  }
+  if (!headers['user-agent'] && globalThis.navigator?.userAgent) {
+    headers['user-agent'] = globalThis.navigator.userAgent;
+  }
+  // On-demand cookie lookup covers cases where the service worker woke up directly
+  // from downloads.onDeterminingFilename without a prior webRequest snapshot.
+  if (!headers.cookie) {
+    const cookies = await getCookieHeader(downloadUrl);
+    if (cookies) {
+      headers.cookie = cookies;
+    }
   }
 
   try {
@@ -859,17 +1147,10 @@ async function handoffAutomaticDownload(
   );
 }
 
-async function getCookieHeader(url: string) {
-  try {
-    const cookies = await browser.cookies.getAll({ url });
-    return cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join('; ');
-  } catch (error) {
-    console.warn('Failed to read cookies', error);
-    return '';
-  }
-}
-
-async function buildContextPayload(info: Record<string, any>, tab?: Record<string, any>) {
+async function buildContextPayload(
+  info: Record<string, any>,
+  tab?: Record<string, any>,
+) {
   let url = '';
   let filename = '';
 
@@ -912,7 +1193,10 @@ async function buildContextPayload(info: Record<string, any>, tab?: Record<strin
   return buildPayloadFromHeaders(url, filename, headers, referer);
 }
 
-async function handleContextMenuAction(info: Record<string, any>, tab?: Record<string, any>) {
+async function handleContextMenuAction(
+  info: Record<string, any>,
+  tab?: Record<string, any>,
+) {
   if (await getDisableState()) {
     await createNotification('Extension is disabled.');
     return;
@@ -920,7 +1204,9 @@ async function handleContextMenuAction(info: Record<string, any>, tab?: Record<s
 
   const payload = await buildContextPayload(info, tab);
   if (!payload) {
-    await createNotification('Only HTTP and HTTPS resources can be sent to Hanabi.');
+    await createNotification(
+      'Only HTTP and HTTPS resources can be sent to Hanabi.',
+    );
     return;
   }
 
@@ -975,7 +1261,8 @@ async function removeContextMenus() {
 
 async function syncContextMenusNow() {
   const values = await browser.storage.local.get({
-    [STORAGE_KEYS.enableContextMenus]: STORAGE_DEFAULTS[STORAGE_KEYS.enableContextMenus],
+    [STORAGE_KEYS.enableContextMenus]:
+      STORAGE_DEFAULTS[STORAGE_KEYS.enableContextMenus],
   });
 
   await removeContextMenus();
@@ -995,37 +1282,70 @@ function scheduleContextMenuSync() {
   return contextMenuSyncPromise;
 }
 
-function handleRequestHeaders(details: Record<string, any>) {
-  const headers = normalizeHeaders(details.requestHeaders);
-  const supportsRange = (details.requestHeaders ?? []).some((header: Record<string, any>) => {
-    return String(header.name ?? '').toLowerCase() === 'range';
+async function ensureHeartbeatAlarm() {
+  try {
+    const existing = await browser.alarms.get(HEARTBEAT_ALARM);
+    if (
+      existing &&
+      existing.periodInMinutes === HEARTBEAT_ALARM_INTERVAL_MINUTES
+    ) {
+      return;
+    }
+    await browser.alarms.create(HEARTBEAT_ALARM, {
+      periodInMinutes: HEARTBEAT_ALARM_INTERVAL_MINUTES,
+    });
+  } catch (error) {
+    console.warn('Failed to ensure heartbeat alarm', error);
+  }
+}
+
+/**
+ * Lightweight Service Worker wakeup hydration.
+ * Never rebuilds context menus or runs blocking port scans.
+ */
+async function hydrateServiceWorker() {
+  const values = await browser.storage.local.get({
+    [STORAGE_KEYS.isConnected]: STORAGE_DEFAULTS[STORAGE_KEYS.isConnected],
+    [STORAGE_KEYS.popupLocale]: STORAGE_DEFAULTS[STORAGE_KEYS.popupLocale],
+    [STORAGE_KEYS.shouldDisableExtension]:
+      STORAGE_DEFAULTS[STORAGE_KEYS.shouldDisableExtension],
+    [STORAGE_KEYS.enableAutomaticHandoff]:
+      STORAGE_DEFAULTS[STORAGE_KEYS.enableAutomaticHandoff],
   });
 
-  const snapshot: HeaderSnapshot = {
-    headers,
-    capturedAt: Date.now(),
-    supportsRange,
-  };
+  const connected = values[STORAGE_KEYS.isConnected] === true;
+  const disabled = values[STORAGE_KEYS.shouldDisableExtension] === true;
+  const automaticHandoff = values[STORAGE_KEYS.enableAutomaticHandoff] !== false;
 
-  // Prune requestHeadersByRequestId to prevent memory leaks
-  const now = Date.now();
-  if (now % 10 === 0) { // Prune roughly 10% of the time to save CPU
-    for (const [id, snap] of requestHeadersByRequestId) {
-      if (now - snap.capturedAt > 5 * 60 * 1000) { // 5 minutes TTL
-        requestHeadersByRequestId.delete(id);
-      }
-    }
+  lastPersistedConnectionStatus = connected;
+  lastPersistedPopupLocale = String(
+    values[STORAGE_KEYS.popupLocale] ?? STORAGE_DEFAULTS[STORAGE_KEYS.popupLocale],
+  );
+
+  await syncHeaderCaptureListener({
+    disabled,
+    automaticHandoff,
+    connected,
+  });
+  await ensureHeartbeatAlarm();
+}
+
+function scheduleHydrate() {
+  if (hydratePromise) {
+    return hydratePromise;
   }
 
-  requestHeadersByRequestId.set(details.requestId, snapshot);
-  rememberHeaderSnapshot(details.url, headers, supportsRange);
+  hydratePromise = hydrateServiceWorker().finally(() => {
+    hydratePromise = null;
+  });
+
+  return hydratePromise;
 }
 
-function clearRequestHeaders(requestId: string) {
-  requestHeadersByRequestId.delete(requestId);
-}
-
-async function initialize() {
+/**
+ * Full initialization run only on extension install/update or browser startup.
+ */
+async function initializeExtension() {
   const state = await browser.storage.local.get(STORAGE_DEFAULTS);
   const pendingDefaults: Record<string, boolean | string | number> = {};
 
@@ -1039,10 +1359,25 @@ async function initialize() {
     await browser.storage.local.set(pendingDefaults);
   }
 
+  lastPersistedConnectionStatus = state[STORAGE_KEYS.isConnected] === true;
+  lastPersistedPopupLocale = String(
+    state[STORAGE_KEYS.popupLocale] ?? STORAGE_DEFAULTS[STORAGE_KEYS.popupLocale],
+  );
+
   await scheduleContextMenuSync();
+  await ensureHeartbeatAlarm();
   await syncConnectionBadge();
-  await checkConnection({ force: true, sendHeartbeat: true });
-  await browser.alarms.create(HEARTBEAT_ALARM, { periodInMinutes: HEARTBEAT_ALARM_INTERVAL_MINUTES });
+
+  if (state[STORAGE_KEYS.shouldDisableExtension] === true) {
+    await syncHeaderCaptureListener({ disabled: true });
+    return;
+  }
+
+  await checkConnection({
+    force: true,
+    sendHeartbeat: true,
+    portScan: 'nearby',
+  });
 }
 
 function scheduleInitialize() {
@@ -1050,7 +1385,7 @@ function scheduleInitialize() {
     return initializePromise;
   }
 
-  initializePromise = initialize().finally(() => {
+  initializePromise = initializeExtension().finally(() => {
     initializePromise = null;
   });
 
@@ -1059,42 +1394,37 @@ function scheduleInitialize() {
 
 export default defineBackground(() => {
   browser.contextMenus.onClicked.addListener((info, tab) => {
-    void handleContextMenuAction(info as Record<string, any>, tab as Record<string, any>);
+    void handleContextMenuAction(
+      info as Record<string, any>,
+      tab as Record<string, any>,
+    );
   });
 
   browser.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === HEARTBEAT_ALARM) {
-      void checkConnection({ force: true, sendHeartbeat: true });
+    if (alarm.name !== HEARTBEAT_ALARM) {
+      return;
     }
+
+    void (async () => {
+      if (await getDisableState()) {
+        await syncHeaderCaptureListener({ disabled: true });
+        return;
+      }
+      await checkConnection({
+        force: true,
+        sendHeartbeat: true,
+        portScan: 'primary',
+      });
+    })();
   });
 
-  browser.webRequest.onSendHeaders.addListener(
-    (details) => {
-      handleRequestHeaders(details as Record<string, any>);
-    },
-    HEADER_CAPTURE_FILTER,
-    getOnSendHeadersExtraInfoSpec(),
-  );
-
-  browser.webRequest.onCompleted.addListener(
-    (details) => {
-      clearRequestHeaders(String((details as Record<string, any>).requestId ?? ''));
-    },
-    HEADER_CAPTURE_FILTER,
-  );
-
-  browser.webRequest.onErrorOccurred.addListener(
-    (details) => {
-      clearRequestHeaders(String((details as Record<string, any>).requestId ?? ''));
-    },
-    HEADER_CAPTURE_FILTER,
-  );
-
   if (supportsDownloadDeterminingFilename()) {
-    browser.downloads.onDeterminingFilename.addListener((downloadItem, suggest) => {
-      suggest();
-      void handoffAutomaticDownload(downloadItem as Record<string, any>);
-    });
+    browser.downloads.onDeterminingFilename.addListener(
+      (downloadItem, suggest) => {
+        suggest();
+        void handoffAutomaticDownload(downloadItem as Record<string, any>);
+      },
+    );
   } else {
     browser.downloads.onCreated.addListener((downloadItem) => {
       void handoffAutomaticDownload(downloadItem as Record<string, any>, {
@@ -1138,7 +1468,15 @@ export default defineBackground(() => {
       STORAGE_KEYS.portMode in changes
     ) {
       lastConnectionCheck = null;
-      void checkConnection({ force: true });
+      void checkConnection({ force: true, portScan: 'primary' });
+    }
+
+    if (
+      STORAGE_KEYS.shouldDisableExtension in changes ||
+      STORAGE_KEYS.enableAutomaticHandoff in changes ||
+      STORAGE_KEYS.isConnected in changes
+    ) {
+      void syncHeaderCaptureListener();
     }
 
     if (
@@ -1149,5 +1487,6 @@ export default defineBackground(() => {
     }
   });
 
-  void scheduleInitialize();
+  // Lightweight hydration only on SW wakeup; full init runs on onInstalled/onStartup.
+  void scheduleHydrate();
 });
