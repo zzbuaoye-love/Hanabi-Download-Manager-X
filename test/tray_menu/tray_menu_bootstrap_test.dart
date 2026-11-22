@@ -1,6 +1,8 @@
+import 'dart:convert';
 import 'dart:ui';
 
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hanabi_download_manager_x/tray_menu/tray_menu_bootstrap.dart';
 
@@ -280,5 +282,99 @@ void main() {
     await tester.pump(const Duration(milliseconds: 61));
     await tester.pump();
     expect(resizeCalls, greaterThanOrEqualTo(2));
+  });
+
+  testWidgets('prewarm, reveal, and exit fade never drop to zero opacity',
+      (tester) async {
+    const channel = MethodChannel('com.hanabi.download/window');
+    double? opacityAtResize;
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'resizeWindow') {
+        final fadeFinder = find.descendant(
+          of: find.byType(TrayMenuContent),
+          matching: find.byType(FadeTransition),
+        );
+        if (fadeFinder.evaluate().isNotEmpty) {
+          opacityAtResize =
+              tester.widget<FadeTransition>(fadeFinder.first).opacity.value;
+        }
+      }
+      return true;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    // 1. Prewarm (showOnReady: false): menu must stay painted at full opacity
+    // while resizeWindow runs so Windows never hits OnEmptyFrameGenerated().
+    await tester.pumpWidget(
+      const TrayMenuApp(
+        launchData: TrayMenuLaunchData(
+          localeTag: 'zh-CN',
+          mousePositionX: 0,
+          mousePositionY: 0,
+          showOnReady: false,
+        ),
+        locale: Locale('zh', 'CN'),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(opacityAtResize, isNotNull);
+    expect(opacityAtResize!, greaterThanOrEqualTo(kTrayMenuMinSurfaceOpacity),
+        reason: 'prewarm resize must not run with a zero-opacity scene');
+
+    // 2. Reveal via updateTrayMenuPayload(show_on_ready: true): even frame 0
+    // of the entrance fade must keep non-zero opacity.
+    final revealPayload = jsonEncode(const <String, Object>{
+      'locale': 'zh-CN',
+      'mouse_x': 120.0,
+      'mouse_y': 120.0,
+      'show_on_ready': true,
+      'theme_mode': 'dark',
+    });
+    await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+      channel.name,
+      channel.codec.encodeMethodCall(
+        MethodCall('updateTrayMenuPayload', <String, Object>{
+          'payload': revealPayload,
+        }),
+      ),
+      (_) {},
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final entranceFade = tester.widget<FadeTransition>(
+      find
+          .descendant(
+            of: find.byType(TrayMenuContent),
+            matching: find.byType(FadeTransition),
+          )
+          .first,
+    );
+    expect(
+      entranceFade.opacity.value,
+      greaterThanOrEqualTo(kTrayMenuMinSurfaceOpacity),
+      reason: 'entrance animation must stay above zero alpha on every frame',
+    );
+
+    // 3. Exit fade via Escape: AnimatedOpacity must never drop to 0.0.
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final exitOpacity = tester.widget<AnimatedOpacity>(
+      find.byType(AnimatedOpacity),
+    );
+    expect(
+      exitOpacity.opacity,
+      greaterThanOrEqualTo(kTrayMenuMinSurfaceOpacity),
+      reason: 'exit fade must not leave a zero-opacity empty scene behind',
+    );
   });
 }

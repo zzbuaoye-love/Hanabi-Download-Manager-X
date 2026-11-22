@@ -20,6 +20,14 @@ const MethodChannel _windowChannel =
 @visibleForTesting
 const EdgeInsets kTrayMenuWindowInsets = EdgeInsets.fromLTRB(12, 8, 12, 20);
 
+/// Floor for whole-menu fade transitions so the tray view never submits a
+/// zero-layer ("empty") scene while Flutter's Windows embedder has a pending
+/// resize. Flutter 3.44's `FlutterWindowsView::OnEmptyFrameGenerated` swaps
+/// `resize_target_width_` and `resize_target_height_` when recreating the
+/// fixed-size ANGLE swapchain, stretching and cropping every later frame.
+@visibleForTesting
+const double kTrayMenuMinSurfaceOpacity = 0.02;
+
 @visibleForTesting
 Size calculateTrayMenuWindowSize(Size contentSize) {
   return Size(
@@ -394,42 +402,58 @@ class _TrayMenuAppState extends State<TrayMenuApp> with WidgetsBindingObserver {
           )
         : baseTheme;
 
-    return FluentApp(
-      title: 'Hanabi Tray Menu',
-      debugShowCheckedModeBanner: false,
-      theme: appliedTheme,
-      locale: widget.locale,
-      supportedLocales: AppLocalizations.supportedLocales,
-      localizationsDelegates: const [
-        AppLocalizations.delegate,
-        FallbackFluentLocalizationsDelegate(),
-        FallbackMaterialLocalizationsDelegate(),
-        FallbackCupertinoLocalizationsDelegate(),
-        GlobalWidgetsLocalizations.delegate,
+    return Stack(
+      textDirection: TextDirection.ltr,
+      fit: StackFit.expand,
+      children: [
+        // Anchor a single 1/255-alpha pixel behind the panel header padding so
+        // even Frame 0 (while async localization delegates resolve) submits a
+        // non-empty scene and can never trip Windows' empty-frame resize bug.
+        const Positioned(
+          left: 120,
+          top: 12,
+          width: 1,
+          height: 1,
+          child: ColoredBox(color: Color(0x012A2A2A)),
+        ),
+        FluentApp(
+          title: 'Hanabi Tray Menu',
+          debugShowCheckedModeBanner: false,
+          theme: appliedTheme,
+          locale: widget.locale,
+          supportedLocales: AppLocalizations.supportedLocales,
+          localizationsDelegates: const [
+            AppLocalizations.delegate,
+            FallbackFluentLocalizationsDelegate(),
+            FallbackMaterialLocalizationsDelegate(),
+            FallbackCupertinoLocalizationsDelegate(),
+            GlobalWidgetsLocalizations.delegate,
+          ],
+          builder: (context, child) {
+            Widget content = child ?? const SizedBox.shrink();
+            if (widget.themeConfig?.hasFontFamily == true) {
+              content = DefaultTextStyle.merge(
+                style: TextStyle(
+                  fontFamily: fontFamily,
+                  fontFamilyFallback: fontFallbacks,
+                ),
+                child: content,
+              );
+            }
+            if (_disableWindowsSemanticsWorkaround) {
+              content = ExcludeSemantics(child: content);
+            }
+            final scaleFactor = widget.themeConfig?.safeTextScaleFactor ?? 1.0;
+            return MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: TextScaler.linear(scaleFactor),
+              ),
+              child: content,
+            );
+          },
+          home: TrayMenuWindowPage(launchData: _launchData),
+        ),
       ],
-      builder: (context, child) {
-        Widget content = child ?? const SizedBox.shrink();
-        if (widget.themeConfig?.hasFontFamily == true) {
-          content = DefaultTextStyle.merge(
-            style: TextStyle(
-              fontFamily: fontFamily,
-              fontFamilyFallback: fontFallbacks,
-            ),
-            child: content,
-          );
-        }
-        if (_disableWindowsSemanticsWorkaround) {
-          content = ExcludeSemantics(child: content);
-        }
-        final scaleFactor = widget.themeConfig?.safeTextScaleFactor ?? 1.0;
-        return MediaQuery(
-          data: MediaQuery.of(context).copyWith(
-            textScaler: TextScaler.linear(scaleFactor),
-          ),
-          child: content,
-        );
-      },
-      home: TrayMenuWindowPage(launchData: _launchData),
     );
   }
 }
@@ -900,7 +924,7 @@ class _TrayMenuWindowPageState extends State<TrayMenuWindowPage>
             child: Padding(
               padding: kTrayMenuWindowInsets,
               child: AnimatedOpacity(
-                opacity: _isExitFading ? 0 : 1,
+                opacity: _isExitFading ? kTrayMenuMinSurfaceOpacity : 1,
                 duration: _exitFadeDuration,
                 curve: Curves.easeOut,
                 child: TrayMenuContent(
@@ -1038,6 +1062,10 @@ class _TrayMenuContentState extends State<TrayMenuContent>
   late final AnimationController _entranceController = AnimationController(
     vsync: this,
     duration: _entranceDuration,
+    // Prewarm renders while the native HWND is hidden (revealTick == 0). Keep
+    // the scene painted at full opacity so prewarm warms fonts/shaders and
+    // never drops to an empty scene during the initial window resize.
+    value: widget.revealTick == 0 ? 1.0 : 0.0,
   );
   late final AnimationController _submenuController = AnimationController(
     vsync: this,
@@ -1045,10 +1073,13 @@ class _TrayMenuContentState extends State<TrayMenuContent>
     reverseDuration: _submenuCloseDuration,
   );
 
-  late final Animation<double> _entranceOpacity = CurvedAnimation(
+  late final Animation<double> _entranceOpacity = Tween<double>(
+    begin: kTrayMenuMinSurfaceOpacity,
+    end: 1.0,
+  ).animate(CurvedAnimation(
     parent: _entranceController,
     curve: Curves.easeOutCubic,
-  );
+  ));
   late final Animation<Offset> _entranceSlide = Tween<Offset>(
     begin: const Offset(0, 0.02),
     end: Offset.zero,
@@ -1245,6 +1276,7 @@ class _TrayMenuContentState extends State<TrayMenuContent>
         submenuOffset,
         submenuSpecs?.length ?? 0,
         widget.activeTasks.length,
+        MediaQuery.devicePixelRatioOf(context),
       ),
     );
 

@@ -414,9 +414,9 @@ void WindowBackdropController::ConfigureFrame(bool dark_mode) {
 void WindowBackdropController::ApplyCorners(
     const WindowBackdropConfig& config) {
   if (role_ == WindowBackdropRole::kTrayMenu) {
-    // Flutter owns the disjoint main/submenu silhouettes. Native rounding or
-    // regions would clip the antialiased panel shadows to the rectangular HWND.
-    ::SetWindowRgn(window_, nullptr, TRUE);
+    // FlutterWindow::ApplyTrayMenuWindowRegion owns the disjoint main/submenu
+    // HRGN. Clearing SetWindowRgn here would wipe out the active tray region
+    // on every WM_SIZE / resizeWindow call.
     if (capabilities_.is_windows_11) {
       const DWORD preference = kDwmCornerDoNotRound;
       ::DwmSetWindowAttribute(

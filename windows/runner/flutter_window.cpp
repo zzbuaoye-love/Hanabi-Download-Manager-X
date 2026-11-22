@@ -503,9 +503,13 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       // programmatic layout and placement-state transitions. Applying the
       // width nudge to every WM_SIZE doubles resize traffic and can visibly
       // stutter around responsive-layout breakpoints.
-      if (flutter_controller_ && wparam != SIZE_MINIMIZED &&
-          !is_interactive_resize_ &&
-          (flutter_surface_refresh_pending_ || placement_transition)) {
+      if (kind_ == WindowKind::kTrayMenu) {
+        if (wparam != SIZE_MINIMIZED && !::IsWindowVisible(hwnd)) {
+          flutter_surface_refresh_pending_ = true;
+        }
+      } else if (flutter_controller_ && wparam != SIZE_MINIMIZED &&
+                 !is_interactive_resize_ &&
+                 (flutter_surface_refresh_pending_ || placement_transition)) {
         RefreshFlutterSurface();
         flutter_surface_refresh_pending_ = false;
       }
@@ -1244,6 +1248,14 @@ void FlutterWindow::SetupMethodChannel() {
                     ScaleForWindowDpi(hwnd, anchor_logical_w),
                     ScaleForWindowDpi(hwnd, anchor_logical_h));
                 ::ShowWindow(hwnd, SW_SHOWNORMAL);
+                // If the tray menu was resized while hidden (prewarm, submenu
+                // reset, or cross-DPI move), commit the Flutter child swapchain
+                // once the host HWND is visible so it can never present a stale
+                // or transposed backing surface.
+                if (flutter_surface_refresh_pending_ && flutter_controller_) {
+                  RefreshFlutterSurface();
+                  flutter_surface_refresh_pending_ = false;
+                }
                 SetForegroundWindow(hwnd);
                 SetFocus(hwnd);
               }
@@ -1560,7 +1572,7 @@ bool FlutterWindow::RefreshFlutterSurface() {
     return false;
   }
 
-  if (kind_ != WindowKind::kMain) {
+  if (kind_ == WindowKind::kPopup) {
     flutter_controller_->ForceRedraw();
     return true;
   }
