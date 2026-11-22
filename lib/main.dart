@@ -34,7 +34,6 @@ import 'services/window_effect_service.dart';
 import 'services/window_size_persistence_service.dart';
 import 'services/user_profile_service.dart';
 import 'services/notification_settings_service.dart';
-import 'services/notice_service.dart';
 import 'services/crash_report_service.dart';
 import 'services/download_failure_stats_service.dart';
 import 'services/geo_ip_service.dart';
@@ -315,8 +314,6 @@ void main(List<String> args) async {
     final windowEffectService = WindowEffectService();
     final userProfileService = UserProfileService();
     final notificationSettings = NotificationSettingsService();
-    final noticeService =
-        NoticeService(logger: appLogger, config: clientConfig);
     final crashReportService = CrashReportService(logger: appLogger);
     final localizationService = LocalizationService();
     final pluginLifecycleService = PluginLifecycleService();
@@ -364,7 +361,6 @@ void main(List<String> args) async {
     });
 
     appLogger.info('App', 'Services initialized');
-    noticeService.startOnlineHeartbeat();
 
     // 插件扫描和插件商店索引加载可能触发大量文件 IO / 网络请求，
     // 放到主服务初始化之后异步执行，避免阻塞首帧和主窗口显示。
@@ -409,7 +405,6 @@ void main(List<String> args) async {
           ChangeNotifierProvider.value(value: updateService),
           ChangeNotifierProvider.value(value: windowEffectService),
           ChangeNotifierProvider.value(value: userProfileService),
-          ChangeNotifierProvider.value(value: noticeService),
           ChangeNotifierProvider.value(value: crashReportService),
           ChangeNotifierProvider.value(value: localizationService),
           ChangeNotifierProvider.value(value: pluginLifecycleService),
@@ -441,7 +436,6 @@ class _MyAppState extends State<MyApp>
   PopupBridgeService? _popupBridgeService;
   ClientConfigService? _clientConfig;
   NetworkStatusService? _networkStatus;
-  NoticeService? _noticeService;
   final AppPowerModeService _powerMode = AppPowerModeService();
   bool _showClientUi = !Platform.isWindows;
   bool _syncingPopupBridge = false;
@@ -486,7 +480,6 @@ class _MyAppState extends State<MyApp>
       _clientConfig?.addListener(_handleClientConfigChanged);
     }
     _networkStatus = context.read<NetworkStatusService>();
-    _noticeService = context.read<NoticeService>();
     systemTrayService.onBeforeExit = _prepareForExit;
   }
 
@@ -909,9 +902,6 @@ class _MyAppState extends State<MyApp>
   void _initDownloadListener() {
     _downloadListener = DownloadListenerService(context);
     _downloadListener!.startListening();
-
-    // 注意：在线统计功能已移至网页端
-    // 访问 https://online.zzbuaoye.net 查看统计数据
   }
 
   void _initClipboardListener() {
@@ -944,7 +934,6 @@ class _MyAppState extends State<MyApp>
     await _popupBridgeService?.stop();
     _popupBridgeService = null;
     await NsfxProxyRuntime.stopSystemProxyObserver();
-    _noticeService?.stopOnlineHeartbeat();
     _networkStatus?.stopMonitoring();
     await NativeRenderLogService().stop();
 
@@ -979,7 +968,6 @@ class _MyAppState extends State<MyApp>
     )) {
       systemTrayService.onMainWindowVisibilityChanged = null;
     }
-    _noticeService?.stopOnlineHeartbeat();
     _networkStatus?.stopMonitoring();
     NativeRenderLogService().stop();
     systemTrayService.dispose();

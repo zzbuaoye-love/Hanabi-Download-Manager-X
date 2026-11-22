@@ -222,7 +222,6 @@ class _SettingsPageState extends State<SettingsPage> {
       ClientConfigService.defaultPopupWindowEffectAlpha;
   String _popupNsfxTextMode = ClientConfigService.popupNsfxTextModeDefault;
   bool _enableClipboardListener = true;
-  bool _onlineStatsEnabled = true;
   int _browserExtensionPort = ClientConfigService.defaultBrowserExtensionPort;
   bool _ultraLiteModeEnabled = true;
   int _ultraLiteIdleMinutes = ClientConfigService.defaultUltraLiteIdleMinutes;
@@ -323,7 +322,6 @@ class _SettingsPageState extends State<SettingsPage> {
       final popupWindowEffectAlpha = config.getPopupWindowEffectAlpha();
       final popupNsfxTextMode = config.popupNsfxTextMode;
       final enableClipboardListener = config.getEnableClipboardListener();
-      final onlineStatsEnabled = config.getEnableOnlineStats();
       final browserExtensionPort = config.getBrowserExtensionPort();
       final ultraLiteModeEnabled = config.getUltraLiteModeEnabled();
       final ultraLiteIdleMinutes = config.getUltraLiteIdleMinutes();
@@ -337,7 +335,6 @@ class _SettingsPageState extends State<SettingsPage> {
           _popupWindowEffectAlpha = popupWindowEffectAlpha;
           _popupNsfxTextMode = popupNsfxTextMode;
           _enableClipboardListener = enableClipboardListener;
-          _onlineStatsEnabled = onlineStatsEnabled;
           _browserExtensionPort = browserExtensionPort;
           _ultraLiteModeEnabled = ultraLiteModeEnabled;
           _ultraLiteIdleMinutes = ultraLiteIdleMinutes;
@@ -608,37 +605,6 @@ class _SettingsPageState extends State<SettingsPage> {
                 ?.promptFromCurrentClipboard(),
           );
         }
-      }
-    } catch (e) {
-      if (mounted) {
-        final t = AppLocalizations.of(context)!;
-        NotificationManager.of(context)?.showError(
-          t.settingsSaveFailedTitle,
-          message: t.settingsSaveFailedMessage(e.toString()),
-        );
-      }
-    }
-  }
-
-  Future<void> _saveOnlineStatsEnabled(bool value) async {
-    try {
-      final t = AppLocalizations.of(context)!;
-      final config = Provider.of<ClientConfigService>(context, listen: false);
-      await config.setEnableOnlineStats(value);
-
-      if (mounted) {
-        setState(() {
-          _onlineStatsEnabled = value;
-        });
-
-        NotificationManager.of(context)?.showSuccess(
-          value
-              ? t.settingsOnlineStatsEnabledTitle
-              : t.settingsOnlineStatsDisabledTitle,
-          message: value
-              ? t.settingsOnlineStatsEnabledMessage
-              : t.settingsOnlineStatsDisabledMessage,
-        );
       }
     } catch (e) {
       if (mounted) {
@@ -4065,17 +4031,6 @@ class _SettingsPageState extends State<SettingsPage> {
         title: t.settingsTabAdvanced,
         icon: custom_icons.FluentIcons.developer_tools,
         children: [
-          _buildSettingItem(
-            context,
-            searchId: 'settingsOnlineStats',
-            title: t.settingsOnlineStatsTitle,
-            subtitle: t.settingsOnlineStatsSubtitle,
-            trailing: ToggleSwitch(
-              checked: _onlineStatsEnabled,
-              onChanged: _saveOnlineStatsEnabled,
-            ),
-          ),
-          const SizedBox(height: 12),
           _buildSettingItem(
             context,
             searchId: 'settingsDownloadCardHttpBadge',

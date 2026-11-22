@@ -33,7 +33,6 @@ import 'widgets/completed_list.dart';
 import 'widgets/settings_page.dart';
 import 'widgets/plugin_store_page.dart';
 import 'widgets/about_page.dart';
-import 'widgets/notice_page.dart';
 import 'widgets/debug/log_page.dart';
 import 'widgets/debug/status_page.dart';
 import 'widgets/debug/connection_debug_page.dart';
@@ -83,7 +82,6 @@ class _HomeScreenState extends State<HomeScreen>
   static const String _pagePerformance = 'performance';
   static const String _pageConnectionDebug = 'connection_debug';
   static const String _pageSettings = 'settings';
-  static const String _pageNotice = 'notice';
   static const String _pageAbout = 'about';
 
   static const Set<String> _debugPageIds = {
@@ -93,7 +91,6 @@ class _HomeScreenState extends State<HomeScreen>
     _pageConnectionDebug,
     _pagePlugins,
     _pageSettings,
-    _pageNotice,
     _pageAbout,
   };
 
@@ -104,7 +101,6 @@ class _HomeScreenState extends State<HomeScreen>
     _pagePerformance,
     _pageConnectionDebug,
     _pageSettings,
-    _pageNotice,
     _pageAbout,
   };
 
@@ -318,12 +314,6 @@ class _HomeScreenState extends State<HomeScreen>
     }
 
     bottomItems.addAll([
-      NavigationItem(
-        id: _pageNotice,
-        icon: CustomIcons.FluentIcons.alert_20,
-        title: t.homeNavNotice,
-        body: const NoticePage(key: ValueKey('notice_page')),
-      ),
       NavigationItem(
         id: _pageSettings,
         icon: CustomIcons.FluentIcons.settings,
@@ -1144,7 +1134,7 @@ class _HomeScreenState extends State<HomeScreen>
       _currentIndex = navItems.length - 1;
     }
 
-    // 如果内核正在运行，或者当前页面是调试页面（日志、状态、Web检测、在线统计、性能监控），直接显示页面
+    // 如果内核正在运行，或者当前页面是调试页面（日志、状态、性能监控、连接调试等），直接显示页面
     final currentItem = navItems[_currentIndex];
     final currentPageId = currentItem.id;
     final isDebugPage = _debugPageIds.contains(currentPageId);

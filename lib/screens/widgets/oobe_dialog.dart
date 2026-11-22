@@ -40,13 +40,11 @@ class _HanabiOobeDialogState extends State<_HanabiOobeDialog> {
   bool _notifyOnComplete = true;
   bool _enablePopupWindow = true;
   bool _enableClipboardListener = true;
-  bool _enableOnlineStats = true;
 
   late bool _initialAutoStartDownload;
   late bool _initialNotifyOnComplete;
   late bool _initialEnablePopupWindow;
   late bool _initialEnableClipboardListener;
-  late bool _initialEnableOnlineStats;
 
   bool get _isLastPage => _page == 2;
   bool get _termsReading => _termsReadCountdown > 0;
@@ -68,13 +66,11 @@ class _HanabiOobeDialogState extends State<_HanabiOobeDialog> {
     _notifyOnComplete = config.getNotifyOnComplete();
     _enablePopupWindow = config.getEnablePopupWindow();
     _enableClipboardListener = config.getEnableClipboardListener();
-    _enableOnlineStats = config.getEnableOnlineStats();
 
     _initialAutoStartDownload = _autoStartDownload;
     _initialNotifyOnComplete = _notifyOnComplete;
     _initialEnablePopupWindow = _enablePopupWindow;
     _initialEnableClipboardListener = _enableClipboardListener;
-    _initialEnableOnlineStats = _enableOnlineStats;
     _initialized = true;
   }
 
@@ -262,13 +258,6 @@ class _HanabiOobeDialogState extends State<_HanabiOobeDialog> {
               : 'Download, popup, clipboard, and notification preferences are loaded as-is.',
         ),
         _buildIntroRow(
-          icon: custom_icons.FluentIcons.globe_shield_24,
-          title: _isZh ? '在线统计默认开启' : 'Online count defaults on',
-          body: _isZh
-              ? '只发送匿名在线心跳和按周期派生的匿名统计 token，不上传 IP、UA、指纹、下载内容或原始本地标识；引导完成前不会发送统计数据'
-              : 'Only anonymous online heartbeats and period-based stats tokens are sent, never IP, UA, fingerprints, downloads, or the local source identifier.',
-        ),
-        _buildIntroRow(
           icon: custom_icons.FluentIcons.document_24,
           title: _isZh ? '软件协议内容' : 'Review agreements',
           body: _isZh
@@ -335,15 +324,6 @@ class _HanabiOobeDialogState extends State<_HanabiOobeDialog> {
             value: _enableClipboardListener,
             onChanged: (value) =>
                 setState(() => _enableClipboardListener = value),
-          ),
-          _buildSettingSwitch(
-            icon: custom_icons.FluentIcons.people_24,
-            title: _isZh ? '参与实时在线人数统计' : 'Join live online count',
-            subtitle: _isZh
-                ? '默认开启(荐),用于匿名在线人数和活跃去重统计，不上传 UA、指纹、下载内容或原始本地标识'
-                : 'On by default for anonymous online count and active-user dedupe; no UA, fingerprints, downloads, or local source identifier.',
-            value: _enableOnlineStats,
-            onChanged: (value) => setState(() => _enableOnlineStats = value),
           ),
         ],
       ),
@@ -710,9 +690,6 @@ class _HanabiOobeDialogState extends State<_HanabiOobeDialog> {
       }
       if (_enableClipboardListener != _initialEnableClipboardListener) {
         await config.setEnableClipboardListener(_enableClipboardListener);
-      }
-      if (_enableOnlineStats != _initialEnableOnlineStats) {
-        await config.setEnableOnlineStats(_enableOnlineStats);
       }
 
       await config.markOobeCompleted();
