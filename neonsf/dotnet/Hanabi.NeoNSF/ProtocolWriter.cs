@@ -86,7 +86,7 @@ internal sealed class ProtocolWriter : IDisposable
                 writer.WriteString("requestId", requestId);
             }
             writer.WriteBoolean("ok", ok);
-            if (!string.IsNullOrWhiteSpace(error))
+            if (!ok && !string.IsNullOrWhiteSpace(error))
             {
                 writer.WriteString("error", error);
             }
@@ -97,6 +97,11 @@ internal sealed class ProtocolWriter : IDisposable
     {
         lock (_gate)
         {
+            if (_broken)
+            {
+                return;
+            }
+            _broken = true;
             _json.Dispose();
             try
             {

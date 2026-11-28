@@ -7,6 +7,7 @@ import 'package:path/path.dart' as path;
 import '../../../utils/constants.dart';
 import '../../app_logger_service.dart';
 import '../kernel_interface.dart';
+import '../next/downloader/download_header_builder.dart';
 import 'neonsf_process_bridge.dart';
 import 'neonsf_task_storage.dart';
 
@@ -25,6 +26,7 @@ class NeoNsfKernel implements KernelInterface {
       <String, Map<String, String>>{};
   final Map<String, Map<String, String>> _resumeValidators =
       <String, Map<String, String>>{};
+  final Map<String, int> _taskConfigRevision = <String, int>{};
   final Set<String> _detachingTasks = <String>{};
 
   /// Tasks that were mid-flight when the sidecar died, replayed once it is back.
@@ -42,6 +44,9 @@ class NeoNsfKernel implements KernelInterface {
   Timer? _statisticsTimer;
   Timer? _saveTimer;
   bool _isRunning = false;
+  bool _dirty = false;
+  bool _disposed = false;
+  int _configRevision = 0;
   DownloadConfig _config = DownloadConfig();
   late String _downloadDir;
 
@@ -50,7 +55,7 @@ class NeoNsfKernel implements KernelInterface {
 
   @override
   String get name =>
-      '${AppConstants.neoKernelName} ${AppConstants.neoKernelVersion} (Experimental)';
+      '${AppConstants.neoKernelName} ${AppConstants.neoKernelVersion}';
 
   @override
   bool get isRunning => _isRunning;
@@ -111,11 +116,15 @@ class NeoNsfKernel implements KernelInterface {
         (_) => _emitStatistics(),
       );
       _saveTimer = Timer.periodic(
-        const Duration(seconds: 2),
-        (_) => _saveInBackground(),
+        const Duration(seconds: 10),
+        (_) {
+          if (_dirty && _hasActiveWork()) {
+            _saveInBackground();
+          }
+        },
       );
       _isRunning = true;
-      _logger.info('NeoNSF', 'NeoNSF experimental kernel started');
+      _logger.info('NeoNSF', 'NeoNSF kernel started');
       return true;
     } catch (error) {
       _logger.warning('NeoNSF', 'NeoNSF startup failed: $error');
@@ -172,7 +181,10 @@ class NeoNsfKernel implements KernelInterface {
     final targetDir =
         (saveDir?.trim().isNotEmpty ?? false) ? saveDir!.trim() : _downloadDir;
     await Directory(targetDir).create(recursive: true);
-    final resolvedName = await _resolveConflict(filename, targetDir);
+    final resolvedName = await _resolveConflict(
+      _sanitizeFileName(filename),
+      targetDir,
+    );
     final taskId = _generateId();
     final task = DownloadTask(
       id: taskId,
@@ -204,11 +216,12 @@ class NeoNsfKernel implements KernelInterface {
         _tasks.remove(taskId);
         _requestHeaders.remove(taskId);
         _resumeValidators.remove(taskId);
+        _taskConfigRevision.remove(taskId);
         await _saveTasks();
         rethrow;
       }
     }
-    _progressController.add(task);
+    _emitProgress(task);
     return taskId;
   }
 
@@ -217,22 +230,53 @@ class NeoNsfKernel implements KernelInterface {
     String? userAgent,
     String? cookies,
     Map<String, dynamic>? headers,
-  }) =>
-      <String, String>{
-        for (final entry in (headers ?? const <String, dynamic>{}).entries)
-          entry.key: entry.value.toString(),
-        if (referer?.trim().isNotEmpty ?? false) 'Referer': referer!.trim(),
-        if (cookies?.trim().isNotEmpty ?? false) 'Cookie': cookies!.trim(),
-        'User-Agent': (userAgent?.trim().isNotEmpty ?? false)
-            ? userAgent!.trim()
-            : _config.defaultUserAgent,
-      };
+  }) {
+    final raw = <String, String>{
+      for (final entry in (headers ?? const <String, dynamic>{}).entries)
+        if (entry.value != null) entry.key: entry.value.toString(),
+    };
+    final sanitized = sanitizeDownloadHeaders(raw);
+    final resolvedReferer = (referer?.trim().isNotEmpty ?? false)
+        ? referer!.trim()
+        : lookupHeaderValue(headers, 'referer');
+    final resolvedCookie = (cookies?.trim().isNotEmpty ?? false)
+        ? cookies!.trim()
+        : lookupHeaderValue(headers, 'cookie');
+    final resolvedUserAgent = (userAgent?.trim().isNotEmpty ?? false)
+        ? userAgent!.trim()
+        : lookupHeaderValue(headers, 'user-agent') ?? _config.defaultUserAgent;
+    return <String, String>{
+      ...sanitized,
+      if (resolvedReferer != null) 'Referer': resolvedReferer,
+      if (resolvedCookie != null) 'Cookie': resolvedCookie,
+      'User-Agent': resolvedUserAgent,
+    };
+  }
 
   Future<bool> _enqueueTask(DownloadTask task) {
     final requestHeaders = _requestHeaders[task.id]?.isNotEmpty == true
         ? _requestHeaders[task.id]!
         : _buildRequestHeaders();
     final proxy = _config.proxy;
+    final proxyType = proxy?.type.trim().toLowerCase() ?? 'direct';
+    final proxyHost = proxy?.host.trim() ?? '';
+    final proxyPort = proxy?.port ?? 0;
+    final proxyEnabled = proxy?.enabled == true &&
+        proxyType != 'direct' &&
+        (proxyType == 'system' ||
+            (proxyHost.isNotEmpty && proxyPort >= 1 && proxyPort <= 65535));
+    final includeProxyAuth = proxyEnabled &&
+        proxyType != 'system' &&
+        (proxy!.requiresAuth ||
+            ((proxy.username?.trim().isNotEmpty ?? false) &&
+                (proxy.password?.isNotEmpty ?? false)));
+    final maxConnections = _config.mode == 'single'
+        ? 1
+        : min(
+            _config.threads.clamp(1, 16),
+            _config.globalMaxConnections.clamp(1, 16),
+          );
+    _taskConfigRevision[task.id] = _configRevision;
     return _bridge.enqueue(<String, dynamic>{
       'taskId': task.id,
       'url': task.url,
@@ -244,22 +288,21 @@ class NeoNsfKernel implements KernelInterface {
       'connectionTimeoutSeconds': _config.connectionTimeout,
       'headerTimeoutSeconds': _config.connectionTimeout.clamp(3, 120),
       'readTimeoutSeconds': _config.readTimeout,
-      'maxConnections': min(
-        _config.threads.clamp(1, 16),
-        _config.globalMaxConnections.clamp(1, 16),
-      ),
+      'maxConnections': maxConnections,
       'httpVersionPolicy': _config.httpVersionPolicy,
       'allowInsecureTls': _config.allowInsecureTls,
       'expectedETag': _resumeValidators[task.id]?['etag'],
       'expectedLastModified': _resumeValidators[task.id]?['lastModified'],
       'proxy': <String, dynamic>{
-        'enabled': proxy?.enabled == true,
-        'type': proxy?.type ?? 'direct',
-        if (proxy?.enabled == true && proxy!.type != 'system') ...{
-          'host': proxy.host,
-          'port': proxy.port,
-          'username': proxy.username,
-          'password': proxy.password,
+        'enabled': proxyEnabled,
+        'type': proxyEnabled ? proxyType : 'direct',
+        if (proxyEnabled && proxyType != 'system') ...{
+          'host': proxyHost,
+          'port': proxyPort,
+          if (includeProxyAuth) ...{
+            'username': proxy.username,
+            'password': proxy.password,
+          },
         },
       },
     });
@@ -280,7 +323,7 @@ class NeoNsfKernel implements KernelInterface {
       task.speed = 0;
       task.eta = 0;
       await _saveTasks();
-      _progressController.add(task);
+      _emitProgress(task);
     }
     return paused;
   }
@@ -288,13 +331,33 @@ class NeoNsfKernel implements KernelInterface {
   @override
   Future<bool> resumeDownload(String taskId) async {
     final task = _tasks[taskId];
-    if (task == null || task.status == DownloadStatus.completed) return false;
+    if (task == null ||
+        task.status == DownloadStatus.completed ||
+        task.status == DownloadStatus.downloading ||
+        task.status == DownloadStatus.pending) {
+      return false;
+    }
+
+    final previousStatus = task.status;
+    final previousError = task.errorMessage;
+    final configChanged = _taskConfigRevision[taskId] != _configRevision;
+    if (configChanged && task.status == DownloadStatus.paused) {
+      await _detachPausedNativeTask(task);
+    }
+
+    // Transition before awaiting bridge commands so fast live started/completed
+    // events arriving during the round trip are not overwritten back to pending.
+    task.status = DownloadStatus.pending;
+    task.errorMessage = null;
+    _emitProgress(task);
 
     var resumed = false;
-    try {
-      resumed = await _bridge.resume(taskId);
-    } catch (error) {
-      _logger.warning('NeoNSF', 'Resume command failed for $taskId: $error');
+    if (!configChanged) {
+      try {
+        resumed = await _bridge.resume(taskId);
+      } catch (error) {
+        _logger.warning('NeoNSF', 'Resume command failed for $taskId: $error');
+      }
     }
 
     if (!resumed) {
@@ -307,16 +370,17 @@ class NeoNsfKernel implements KernelInterface {
         _logger.warning('NeoNSF', 'Re-enqueue failed for $taskId: $error');
         task.status = DownloadStatus.failed;
         task.errorMessage = error.toString();
-        _progressController.add(task);
+        _emitProgress(task);
         return false;
       }
     }
 
     if (resumed) {
       _interruptedTasks.remove(taskId);
-      task.status = DownloadStatus.pending;
-      task.errorMessage = null;
-      _progressController.add(task);
+    } else {
+      task.status = previousStatus;
+      task.errorMessage = previousError;
+      _emitProgress(task);
     }
     return resumed;
   }
@@ -326,12 +390,15 @@ class NeoNsfKernel implements KernelInterface {
     final task = _tasks[taskId];
     if (task == null) return false;
     if (task.status == DownloadStatus.downloading ||
-        task.status == DownloadStatus.pending) {
-      await _requestAndWaitForEvent(
-        taskId: taskId,
-        eventType: 'cancelled',
-        request: () => _bridge.cancel(taskId),
-      );
+        task.status == DownloadStatus.pending ||
+        task.status == DownloadStatus.paused) {
+      try {
+        await _requestAndWaitForEvent(
+          taskId: taskId,
+          eventType: 'cancelled',
+          request: () => _bridge.cancel(taskId),
+        );
+      } catch (_) {}
     }
     for (final candidate in <File>[
       File(task.filepath),
@@ -339,10 +406,20 @@ class NeoNsfKernel implements KernelInterface {
       File('${task.filepath}.neonsf.state'),
       File('${task.filepath}.neonsf.state.tmp'),
     ]) {
-      if (await candidate.exists()) {
-        await candidate.delete();
+      try {
+        if (await candidate.exists()) {
+          await candidate.delete();
+        }
+      } catch (error) {
+        _logger.warning(
+          'NeoNSF',
+          'Failed to delete artifact ${candidate.path}: $error',
+        );
       }
     }
+    _interruptedTasks.remove(taskId);
+    _detachingTasks.remove(taskId);
+    _taskConfigRevision.remove(taskId);
     _tasks.remove(taskId);
     _requestHeaders.remove(taskId);
     _resumeValidators.remove(taskId);
@@ -400,26 +477,24 @@ class NeoNsfKernel implements KernelInterface {
         task.status == DownloadStatus.pending) {
       return false;
     }
+    final sanitizedName = _sanitizeFileName(newFileName, fallback: '');
+    if (sanitizedName.isEmpty) return false;
+    final nextPath = path.join(path.dirname(task.filepath), sanitizedName);
+    if (_pathsEqual(task.filepath, nextPath)) {
+      return true;
+    }
+    if (await _hasPathConflict(nextPath, excludeTaskId: taskId)) {
+      return false;
+    }
+
     await _detachPausedNativeTask(task);
-    final nextPath = path.join(path.dirname(task.filepath), newFileName);
-    if (await File(task.filepath).exists()) {
-      await File(task.filepath).rename(nextPath);
+    if (!await _moveTaskArtifacts(task.filepath, nextPath)) {
+      return false;
     }
-    final partial = File('${task.filepath}.neonsf.partial');
-    if (await partial.exists()) {
-      await partial.rename('$nextPath.neonsf.partial');
-    }
-    final checkpoint = File('${task.filepath}.neonsf.state');
-    if (await checkpoint.exists()) {
-      await checkpoint.rename('$nextPath.neonsf.state');
-    }
-    final checkpointTemp = File('${task.filepath}.neonsf.state.tmp');
-    if (await checkpointTemp.exists()) {
-      await checkpointTemp.rename('$nextPath.neonsf.state.tmp');
-    }
-    _tasks[taskId] = _copyTask(task, filename: newFileName, filepath: nextPath);
+    _tasks[taskId] =
+        _copyTask(task, filename: sanitizedName, filepath: nextPath);
     await _saveTasks();
-    _progressController.add(_tasks[taskId]!);
+    _emitProgress(_tasks[taskId]!);
     return true;
   }
 
@@ -431,28 +506,81 @@ class NeoNsfKernel implements KernelInterface {
         task.status == DownloadStatus.pending) {
       return false;
     }
+    final trimmedDir = targetDir.trim();
+    if (trimmedDir.isEmpty) return false;
+    await Directory(trimmedDir).create(recursive: true);
+    final nextPath = path.join(trimmedDir, task.filename);
+    if (_pathsEqual(task.filepath, nextPath)) {
+      return true;
+    }
+    if (await _hasPathConflict(nextPath, excludeTaskId: taskId)) {
+      return false;
+    }
+
     await _detachPausedNativeTask(task);
-    await Directory(targetDir).create(recursive: true);
-    final nextPath = path.join(targetDir, task.filename);
-    if (await File(task.filepath).exists()) {
-      await File(task.filepath).rename(nextPath);
-    }
-    final partial = File('${task.filepath}.neonsf.partial');
-    if (await partial.exists()) {
-      await partial.rename('$nextPath.neonsf.partial');
-    }
-    final checkpoint = File('${task.filepath}.neonsf.state');
-    if (await checkpoint.exists()) {
-      await checkpoint.rename('$nextPath.neonsf.state');
-    }
-    final checkpointTemp = File('${task.filepath}.neonsf.state.tmp');
-    if (await checkpointTemp.exists()) {
-      await checkpointTemp.rename('$nextPath.neonsf.state.tmp');
+    if (!await _moveTaskArtifacts(task.filepath, nextPath)) {
+      return false;
     }
     _tasks[taskId] = _copyTask(task, filepath: nextPath);
     await _saveTasks();
-    _progressController.add(_tasks[taskId]!);
+    _emitProgress(_tasks[taskId]!);
     return true;
+  }
+
+  Future<bool> _moveTaskArtifacts(String fromBasePath, String toBasePath) async {
+    const suffixes = <String>[
+      '',
+      '.neonsf.partial',
+      '.neonsf.state',
+      '.neonsf.state.tmp',
+    ];
+    final moved = <(String, String)>[];
+    try {
+      for (final suffix in suffixes) {
+        final srcPath = '$fromBasePath$suffix';
+        final dstPath = '$toBasePath$suffix';
+        final src = File(srcPath);
+        if (!await src.exists()) continue;
+        await _moveFileSafe(src, dstPath);
+        moved.add((srcPath, dstPath));
+      }
+      return true;
+    } catch (error) {
+      _logger.warning(
+        'NeoNSF',
+        'Failed to move artifacts from $fromBasePath to $toBasePath: $error',
+      );
+      for (final pair in moved.reversed) {
+        try {
+          final dst = File(pair.$2);
+          if (await dst.exists()) {
+            await _moveFileSafe(dst, pair.$1);
+          }
+        } catch (_) {}
+      }
+      return false;
+    }
+  }
+
+  Future<void> _moveFileSafe(File source, String destinationPath) async {
+    try {
+      await source.rename(destinationPath);
+    } on FileSystemException {
+      // Cross-volume fallback: copy, verify length, then delete source.
+      final expectedLength = await source.length();
+      final copied = await source.copy(destinationPath);
+      final actualLength = await copied.length();
+      if (actualLength != expectedLength) {
+        try {
+          await copied.delete();
+        } catch (_) {}
+        throw FileSystemException(
+          'Cross-volume copy size mismatch ($actualLength != $expectedLength)',
+          destinationPath,
+        );
+      }
+      await source.delete();
+    }
   }
 
   Future<void> _detachPausedNativeTask(DownloadTask task) async {
@@ -475,6 +603,7 @@ class NeoNsfKernel implements KernelInterface {
   @override
   Future<bool> setConfig(DownloadConfig config) async {
     _config = config;
+    _configRevision++;
     await _pushEngineConfig();
     return true;
   }
@@ -507,13 +636,23 @@ class NeoNsfKernel implements KernelInterface {
   @override
   Future<bool> clearAllData() async {
     for (final task in _tasks.values) {
-      if (task.status == DownloadStatus.downloading) {
-        await _bridge.cancel(task.id);
+      if (task.status == DownloadStatus.downloading ||
+          task.status == DownloadStatus.pending ||
+          task.status == DownloadStatus.paused) {
+        try {
+          if (_bridge.isRunning) {
+            await _bridge.cancel(task.id);
+          }
+        } catch (_) {}
       }
     }
+    _interruptedTasks.clear();
+    _detachingTasks.clear();
+    _taskConfigRevision.clear();
     _tasks.clear();
     _requestHeaders.clear();
     _resumeValidators.clear();
+    _dirty = false;
     await _storage.clear();
     return true;
   }
@@ -626,6 +765,7 @@ class NeoNsfKernel implements KernelInterface {
         task.eta = task.speed > 0 && task.totalSize > task.downloadedSize
             ? ((task.totalSize - task.downloadedSize) / task.speed).ceil()
             : 0;
+        _dirty = true;
       case 'paused':
         task.status = DownloadStatus.paused;
         task.speed = 0;
@@ -637,6 +777,8 @@ class NeoNsfKernel implements KernelInterface {
         task.eta = 0;
         _saveInBackground();
       case 'completed':
+        _requestHeaders.remove(task.id);
+        _taskConfigRevision.remove(task.id);
         task.status = DownloadStatus.completed;
         task.downloadedSize =
             (event['downloadedBytes'] as num?)?.toInt() ?? task.downloadedSize;
@@ -649,7 +791,7 @@ class NeoNsfKernel implements KernelInterface {
         task.eta = 0;
         task.endTime = DateTime.now();
         _saveInBackground();
-        _completeController.add(task);
+        _emitComplete(task);
       case 'failed':
         task.status = DownloadStatus.failed;
         task.errorMessage = event['error']?.toString();
@@ -657,7 +799,7 @@ class NeoNsfKernel implements KernelInterface {
         task.eta = 0;
         _saveInBackground();
     }
-    _progressController.add(task);
+    _emitProgress(task);
   }
 
   void _handleProcessExit(Map<String, dynamic> event) {
@@ -674,7 +816,7 @@ class NeoNsfKernel implements KernelInterface {
         task.errorMessage = willRestart
             ? null
             : 'NeoNSF process exited (${event['exitCode'] ?? 'unknown'}).';
-        _progressController.add(task);
+        _emitProgress(task);
       }
     }
     _saveInBackground();
@@ -694,11 +836,11 @@ class NeoNsfKernel implements KernelInterface {
     for (final taskId in pending) {
       final task = _tasks[taskId];
       if (task == null || task.status == DownloadStatus.completed) continue;
+      task.status = DownloadStatus.pending;
+      task.errorMessage = null;
+      _emitProgress(task);
       try {
         await _enqueueTask(task);
-        task.status = DownloadStatus.pending;
-        task.errorMessage = null;
-        _progressController.add(task);
       } catch (error) {
         _logger.warning(
           'NeoNSF',
@@ -706,7 +848,7 @@ class NeoNsfKernel implements KernelInterface {
         );
         task.status = DownloadStatus.paused;
         task.errorMessage = error.toString();
-        _progressController.add(task);
+        _emitProgress(task);
       }
     }
     _saveInBackground();
@@ -723,10 +865,29 @@ class NeoNsfKernel implements KernelInterface {
             .fold<int>(0, (sum, task) => sum + task.downloadedSize),
       );
 
-  void _emitStatistics() {
-    if (!_statisticsController.isClosed) {
-      _statisticsController.add(_statistics());
+  bool _hasActiveWork() => _tasks.values.any(
+        (task) =>
+            task.status == DownloadStatus.downloading ||
+            task.status == DownloadStatus.pending,
+      );
+
+  void _emitProgress(DownloadTask task) {
+    if (!_progressController.isClosed) {
+      _progressController.add(task);
     }
+  }
+
+  void _emitComplete(DownloadTask task) {
+    if (!_completeController.isClosed) {
+      _completeController.add(task);
+    }
+  }
+
+  void _emitStatistics() {
+    if (_statisticsController.isClosed || !_statisticsController.hasListener) {
+      return;
+    }
+    _statisticsController.add(_statistics());
   }
 
   void _saveInBackground() {
@@ -735,24 +896,85 @@ class NeoNsfKernel implements KernelInterface {
     }));
   }
 
-  Future<void> _saveTasks() => _storage.saveTasks(
-        _tasks,
-        requestHeaders: _requestHeaders,
-        resumeValidators: _resumeValidators,
-      );
+  Future<void> _saveTasks() {
+    _dirty = false;
+    return _storage.saveTasks(
+      _tasks,
+      requestHeaders: _requestHeaders,
+      resumeValidators: _resumeValidators,
+    );
+  }
+
+  bool _pathsEqual(String a, String b) {
+    final normA = path.normalize(a);
+    final normB = path.normalize(b);
+    return Platform.isWindows
+        ? normA.toLowerCase() == normB.toLowerCase()
+        : normA == normB;
+  }
+
+  bool _isOwnedByOtherTask(String targetPath, {String? excludeTaskId}) {
+    for (final existing in _tasks.values) {
+      if (excludeTaskId != null && existing.id == excludeTaskId) continue;
+      if (_pathsEqual(existing.filepath, targetPath)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<bool> _hasPathConflict(
+    String targetPath, {
+    String? excludeTaskId,
+  }) async {
+    if (_isOwnedByOtherTask(targetPath, excludeTaskId: excludeTaskId)) {
+      return true;
+    }
+    return await File(targetPath).exists() ||
+        await File('$targetPath.neonsf.partial').exists() ||
+        await File('$targetPath.neonsf.state').exists() ||
+        await File('$targetPath.neonsf.state.tmp').exists();
+  }
+
+  String _sanitizeFileName(String raw, {String fallback = 'download.bin'}) {
+    final normalized = raw.replaceAll('\\', '/');
+    var base = path.basename(normalized).trim();
+    base = base
+        .replaceAll(RegExp(r'[\x00-\x1F\x7F]'), '')
+        .replaceAll(RegExp(r'[<>:"/\\|?*]'), '_')
+        .replaceAll(RegExp(r'[\s.]+$'), '')
+        .trim();
+    if (base.isEmpty || base == '.' || base == '..') {
+      return fallback;
+    }
+    return base;
+  }
 
   Future<String> _resolveConflict(String filename, String directory) async {
-    final extension = path.extension(filename);
-    final stem = path.basenameWithoutExtension(filename);
-    var candidate = filename;
+    final safeName = _sanitizeFileName(filename);
+    final initialPath = path.join(directory, safeName);
+    if (_config.conflictStrategy == 'overwrite' &&
+        !_isOwnedByOtherTask(initialPath)) {
+      for (final candidate in <File>[
+        File(initialPath),
+        File('$initialPath.neonsf.partial'),
+        File('$initialPath.neonsf.state'),
+        File('$initialPath.neonsf.state.tmp'),
+      ]) {
+        try {
+          if (await candidate.exists()) {
+            await candidate.delete();
+          }
+        } catch (_) {}
+      }
+      return safeName;
+    }
+
+    final extension = path.extension(safeName);
+    final stem = path.basenameWithoutExtension(safeName);
+    var candidate = safeName;
     var index = 1;
-    while (await File(path.join(directory, candidate)).exists() ||
-        await File('${path.join(directory, candidate)}.neonsf.partial')
-            .exists() ||
-        await File('${path.join(directory, candidate)}.neonsf.state')
-            .exists() ||
-        await File('${path.join(directory, candidate)}.neonsf.state.tmp')
-            .exists()) {
+    while (await _hasPathConflict(path.join(directory, candidate))) {
       candidate = '$stem ($index)$extension';
       index++;
     }
@@ -790,9 +1012,23 @@ class NeoNsfKernel implements KernelInterface {
 
   @override
   void dispose() {
-    unawaited(stop());
-    unawaited(_progressController.close());
-    unawaited(_completeController.close());
-    unawaited(_statisticsController.close());
+    if (_disposed) return;
+    _disposed = true;
+    unawaited(
+      stop().whenComplete(() async {
+        try {
+          await _bridge.dispose();
+        } catch (_) {}
+        if (!_progressController.isClosed) {
+          await _progressController.close();
+        }
+        if (!_completeController.isClosed) {
+          await _completeController.close();
+        }
+        if (!_statisticsController.isClosed) {
+          await _statisticsController.close();
+        }
+      }),
+    );
   }
 }

@@ -20,7 +20,7 @@ void main() {
     final ready = await bridge.start();
     expect(ready['protocolVersion'], 2);
     expect(ready['name'], 'NeoNSF');
-    expect(ready['version'], '1.0.0');
+    expect(ready['version'], '1.0-rc1');
     expect(
       (ready['capabilities'] as Map?)?['multiRange'],
       isTrue,

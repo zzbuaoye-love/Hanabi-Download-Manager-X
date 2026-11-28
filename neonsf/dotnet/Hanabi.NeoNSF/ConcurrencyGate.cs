@@ -78,10 +78,13 @@ internal sealed class ConcurrencyGate
 
     public async Task EnterAsync(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         TaskCompletionSource<bool> waiter;
         LinkedListNode<TaskCompletionSource<bool>> node;
         lock (_sync)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (_active < _limit)
             {
                 _active++;

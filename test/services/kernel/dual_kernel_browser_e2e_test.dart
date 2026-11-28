@@ -1,3 +1,4 @@
+import 'package:hanabi_download_manager_x/services/kernel/next/server/http_server.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -138,6 +139,7 @@ Future<String> _postBrowserDownload(
     final request = await client.postUrl(
       Uri.parse('http://127.0.0.1:$port/download/add'),
     );
+    NsfxHttpServer.desktopHeaders(port).forEach(request.headers.set);
     request.headers.contentType = ContentType.json;
     request.write(jsonEncode(<String, dynamic>{
       'url': url,

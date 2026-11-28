@@ -8,6 +8,7 @@ import '../app_power_mode_service.dart';
 import '../client_config_service.dart';
 import 'kernel_interface.dart';
 import 'neonsf/neonsf_kernel.dart';
+import 'neonsf/neonsf_task_storage.dart';
 import 'next/nsfx_kernel.dart';
 
 /// Owns both built-in engines and routes every task back to its original owner.
@@ -40,6 +41,7 @@ class KernelManager extends ChangeNotifier implements KernelInterface {
   StreamSubscription<DownloadTask>? _neoProgressSubscription;
   StreamSubscription<DownloadTask>? _neoCompleteSubscription;
   Future<bool>? _neoNsfStartupFuture;
+  Future<bool>? _startupFuture;
   Timer? _selectionNotifyTimer;
   Timer? _neoNsfPrewarmTimer;
   String? _pendingSelectedKernelId;
@@ -94,8 +96,21 @@ class KernelManager extends ChangeNotifier implements KernelInterface {
   Stream<DownloadStatistics> get onStatistics => _statisticsController.stream;
 
   @override
-  Future<bool> start() async {
-    if (_isStarting) return false;
+  Future<bool> start() {
+    if (isRunning) return Future<bool>.value(true);
+    final inFlight = _startupFuture;
+    if (inFlight != null) return inFlight;
+
+    final future = _startInternal();
+    _startupFuture = future;
+    return future.whenComplete(() {
+      if (identical(_startupFuture, future)) {
+        _startupFuture = null;
+      }
+    });
+  }
+
+  Future<bool> _startInternal() async {
     if (isRunning) return true;
 
     _isStarting = true;
@@ -332,9 +347,12 @@ class KernelManager extends ChangeNotifier implements KernelInterface {
       final neoNsf = _neoNsf;
       final neoAvailable =
           neoNsf?.isRunning == true || await _ensureNeoNsfStarted();
+      final activeNeo = _neoNsf;
       if (neoAvailable &&
-          _neoNsf!.canAccept(url: url, expectedSizeHint: expectedSizeHint)) {
-        final taskId = await _neoNsf!.addDownload(
+          activeNeo != null &&
+          activeNeo.isRunning &&
+          activeNeo.canAccept(url: url, expectedSizeHint: expectedSizeHint)) {
+        final taskId = await activeNeo.addDownload(
           url,
           filename,
           referer: referer,
@@ -423,8 +441,14 @@ class KernelManager extends ChangeNotifier implements KernelInterface {
       await (await _ownerFor(taskId))?.resumeDownload(taskId) ?? false;
 
   @override
-  Future<bool> cancelDownload(String taskId) async =>
-      await (await _ownerFor(taskId))?.cancelDownload(taskId) ?? false;
+  Future<bool> cancelDownload(String taskId) async {
+    final cancelled =
+        await (await _ownerFor(taskId))?.cancelDownload(taskId) ?? false;
+    if (cancelled) {
+      _taskOwners.remove(taskId);
+    }
+    return cancelled;
+  }
 
   @override
   Future<List<DownloadTask>> getTasks() async {
@@ -536,8 +560,13 @@ class KernelManager extends ChangeNotifier implements KernelInterface {
   @override
   Future<bool> clearAllData() async {
     final nsfxCleared = await _nsfx?.clearAllData() ?? false;
-    final neoCleared =
-        _neoNsf?.isRunning == true ? await _neoNsf!.clearAllData() : true;
+    final bool neoCleared;
+    if (_neoNsf?.isRunning == true) {
+      neoCleared = await _neoNsf!.clearAllData();
+    } else {
+      await NeoNsfTaskStorage().clear();
+      neoCleared = true;
+    }
     _taskOwners.clear();
     return nsfxCleared && neoCleared;
   }

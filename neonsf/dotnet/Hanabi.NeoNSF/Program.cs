@@ -5,7 +5,7 @@ using System.Text.Json;
 using Hanabi.NeoNSF;
 
 const string EngineName = "NeoNSF";
-const string EngineVersion = "1.0.0";
+const string EngineVersion = "1.0-rc1";
 const int ProtocolVersion = 2;
 const int MaxConnectionsPerTask = 16;
 

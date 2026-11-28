@@ -1,3 +1,4 @@
+import 'package:hanabi_download_manager_x/services/kernel/protected_storage.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -72,6 +73,65 @@ void main() {
   });
 
   group('P2: task persistence isolation', () {
+    test(
+        'active checkpoint restores progress without rewriting completed history',
+        () async {
+      final storage = TaskStorage(homePath: tempRoot.path);
+      final tasks = <String, Task>{
+        for (var i = 0; i < 200; i++)
+          '$i': Task(
+              id: '$i',
+              url: 'https://example.test/$i',
+              filename: '$i',
+              filepath: p.join(tempRoot.path, '$i'),
+              status: i == 0 ? TaskStatus.downloading : TaskStatus.completed)
+      };
+      await storage.saveTasks(tasks);
+      final history =
+          File(p.join(tempRoot.path, '.hdmx', 'kernel', 'tasks.json'));
+      final original = await history.readAsBytes();
+      tasks['0']!.downloadedSize = 8192;
+      await storage.checkpointActiveTasks(tasks);
+      expect(await history.readAsBytes(), original);
+      final checkpoint = File('${history.path}.checkpoint');
+      final delta =
+          jsonDecode(ProtectedStorage.decode(await checkpoint.readAsString()))
+              as Map;
+      expect(delta.keys, ['0']);
+      final restored = await TaskStorage(homePath: tempRoot.path).loadTasks();
+      expect(restored.length, 200);
+      expect(restored['0']!.downloadedSize, 8192);
+      tasks.remove('0');
+      await storage.saveTasks(tasks);
+      expect(await checkpoint.exists(), false);
+      expect((await storage.loadTasks()).containsKey('0'), false);
+    });
+
+    test(
+        'Windows migrates plaintext credentials in primary and backup and restores a paused task',
+        () async {
+      final file = File(p.join(tempRoot.path, '.hdmx', 'kernel', 'tasks.json'));
+      await file.parent.create(recursive: true);
+      final legacy = jsonEncode({
+        'sample': {
+          'id': 'sample',
+          'url': 'https://example.test',
+          'filename': 'test',
+          'filepath': 'test',
+          'status': 'paused',
+          'cookies': 'session=private-test'
+        }
+      });
+      await file.writeAsString(legacy);
+      final backup = File('${file.path}.bak');
+      await backup.writeAsString(legacy);
+      final tasks = await TaskStorage(homePath: tempRoot.path).loadTasks();
+      expect(tasks['sample']?.cookies, 'session=private-test');
+      for (final stored in [file, backup]) {
+        expect(await stored.readAsString(), isNot(contains('private-test')));
+      }
+    }, skip: !Platform.isWindows);
+
     test('queued writes persist the state captured at save time', () async {
       final storage = TaskStorage(homePath: tempRoot.path);
       final task = Task(
@@ -122,7 +182,8 @@ void main() {
         p.join(tempRoot.path, '.hdmx', 'kernel', 'tasks.json'),
       );
       final json =
-          jsonDecode(await tasksFile.readAsString()) as Map<String, dynamic>;
+          jsonDecode(ProtectedStorage.decode(await tasksFile.readAsString()))
+              as Map<String, dynamic>;
       json['broken-task'] = {'id': null, 'url': 123};
       await tasksFile.writeAsString(jsonEncode(json), flush: true);
 

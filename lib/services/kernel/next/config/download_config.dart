@@ -1,3 +1,5 @@
+import 'dart:math';
+
 class NsfxHttpVersionPolicy {
   static const String auto = 'auto';
   static const String http1Only = 'http1_only';
@@ -287,6 +289,12 @@ class NsfxParallelDownloadPolicy {
     if (!supportsRange) {
       return 'server does not support byte ranges for resume';
     }
+
+    final expectedSize = storedTotalSize ?? 0;
+    final currentSize = observedTotalSize ?? 0;
+    if (expectedSize > 0 && currentSize > 0 && expectedSize != currentSize) {
+      return 'stored file size no longer matches remote resource';
+    }
     if (hasStrongValidator) {
       return null;
     }
@@ -297,15 +305,10 @@ class NsfxParallelDownloadPolicy {
     }
 
     final normalizedSafety = NsfxResumeSafetyLevel.normalize(resumeSafetyLevel);
-    final expectedSize = storedTotalSize ?? 0;
-    final currentSize = observedTotalSize ?? 0;
 
     if (expectedSize <= 0 || currentSize <= 0) {
       return 'cannot verify persisted multi-part resume without both stored '
           'and current file size';
-    }
-    if (expectedSize != currentSize) {
-      return 'stored file size no longer matches remote resource';
     }
     if (normalizedSafety != NsfxResumeSafetyLevel.verifiedNoValidator) {
       return 'cannot safely resume persisted multi-part download without '
@@ -353,12 +356,14 @@ class NsfxRetryPolicy {
   static const int maxTransientRetriesPerSegment = 32;
   static const int defaultMaxGlobalRetryRounds = 6;
 
-  /// Deterministic exponential backoff with bounded jitter.
+  static final Random _jitterRandom = Random();
+
+  /// Exponential backoff with bounded random jitter to prevent retry storms.
   static int segmentRetryDelayMs(int retryCount) {
     final attempt = retryCount < 1 ? 1 : retryCount;
     final exponent = attempt > 6 ? 5 : attempt - 1;
     final baseDelay = 500 * (1 << exponent);
-    final jitter = (attempt * 137) % 250;
+    final jitter = _jitterRandom.nextInt(250);
     return (baseDelay + jitter).clamp(500, 15000);
   }
 
@@ -435,8 +440,22 @@ class NsfxErrorClassifier {
         message.contains('network is unreachable') ||
         message.contains('no route to host') ||
         message.contains('failed host lookup') ||
+        message.contains('socketexception') ||
+        message.contains('errno = 10053') ||
+        message.contains('errno = 10054') ||
+        message.contains('errno = 10060') ||
+        message.contains('errno = 10061') ||
+        message.contains('errno = 11001') ||
+        message.contains('errno = 121') ||
+        message.contains('errno = 32') ||
+        message.contains('errno = 104') ||
+        message.contains('errno = 110') ||
+        message.contains('errno = 111') ||
+        message.contains('errno = 113') ||
         message.contains('proxy_error_') ||
+        message.contains('http 408') ||
         message.contains('http 429') ||
+        message.contains('http 500') ||
         message.contains('http 502') ||
         message.contains('http 503') ||
         message.contains('http 504') ||

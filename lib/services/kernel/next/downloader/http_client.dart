@@ -546,9 +546,91 @@ class NsfxHttpClient {
     return _isProxyTransportError(error);
   }
 
-  bool _shouldUseRhttpTransport(String policy) {
+  bool _shouldUseRhttpTransport(String policy, {NsfxResolvedProxy? proxy}) {
+    final effectiveProxy = proxy ?? _lastResolvedProxy;
     return policy == NsfxHttpVersionPolicy.http2Only ||
-        policy == NsfxHttpVersionPolicy.http3Only;
+        policy == NsfxHttpVersionPolicy.http3Only ||
+        (effectiveProxy.hasProxy && effectiveProxy.type == 'socks5');
+  }
+
+  /// Directly tests connectivity through the configured proxy without falling
+  /// back to direct connections and without mutating [_badProxyCache].
+  Future<bool> probeProxyConnectivity(
+    String url,
+    Map<String, String> headers, {
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    final uri = Uri.tryParse(url);
+    if (uri == null) return false;
+    final proxy = config.proxy.type.trim().toLowerCase() == 'system'
+        ? NsfxProxyRuntime.resolveFromNextConfig(config.proxy, uri)
+        : NsfxResolvedProxy.manual(
+            type: config.proxy.type.trim().toLowerCase() == 'socks'
+                ? 'socks5'
+                : config.proxy.type.trim().toLowerCase(),
+            host: config.proxy.host.trim(),
+            port: config.proxy.port,
+            username: config.proxy.username,
+            password: config.proxy.password,
+            requiresAuth: config.proxy.requiresAuth,
+          );
+    if (!proxy.hasProxy) return false;
+    if (proxy.isManual &&
+        (proxy.host.isEmpty || proxy.port < 1 || proxy.port > 65535)) {
+      return false;
+    }
+
+    if (proxy.type == 'socks5') {
+      HttpClientResponse? response;
+      try {
+        final result = await _sendRhttpRequest(
+          url: url,
+          headers: headers,
+          method: rhttp.HttpMethod.head,
+          connectionTimeout: timeout,
+          idleTimeout: timeout,
+          headerTimeout: timeout,
+          proxy: proxy,
+        );
+        response = result.response;
+        return response.statusCode >= 200 && response.statusCode < 400;
+      } catch (_) {
+        return false;
+      } finally {
+        if (response != null) {
+          try {
+            final sub = response.listen((_) {});
+            await sub.cancel();
+          } catch (_) {}
+        }
+      }
+    }
+
+    HttpClient? probeClient;
+    try {
+      probeClient = createRawHttpClient(
+        httpVersionPolicy: NsfxHttpVersionPolicy.http1Only,
+        connectionTimeout: timeout,
+        idleTimeout: timeout,
+        autoUncompress: false,
+        userAgent: config.defaultUserAgent,
+        allowInsecureTls: config.allowInsecureTls,
+      );
+      NsfxProxyRuntime.applyToHttpClient(probeClient, proxy);
+      final request = await probeClient.headUrl(uri).timeout(timeout);
+      headers.forEach((key, value) {
+        request.headers.set(key, value);
+      });
+      final response = await request.close().timeout(timeout);
+      try {
+        await response.drain<void>().timeout(const Duration(seconds: 2));
+      } catch (_) {}
+      return response.statusCode >= 200 && response.statusCode < 400;
+    } catch (_) {
+      return false;
+    } finally {
+      probeClient?.close(force: true);
+    }
   }
 
   static Future<void> _ensureRhttpInitialized() {
@@ -820,12 +902,10 @@ class NsfxHttpClient {
   }
 
   bool _isProxyErrorStatus(int statusCode) {
-    return statusCode == 502 ||
-        statusCode == 503 ||
-        statusCode == 407 ||
-        statusCode == 504 ||
-        statusCode == 523 ||
-        statusCode == 525;
+    // Only 407 Proxy Authentication Required unambiguously originates from the
+    // proxy; 502/503/504/523/525 are commonly origin/CDN errors and must not
+    // blacklist a healthy proxy.
+    return statusCode == 407;
   }
 
   bool _isProxyTransportError(Object error) {
@@ -1047,7 +1127,10 @@ class NsfxHttpClient {
     DateTime deadline, {
     Duration? strictProbeTimeoutCap,
   }) async {
-    if (_shouldUseRhttpTransport(_activeHttpPolicy)) {
+    if (_shouldUseRhttpTransport(
+      _activeHttpPolicy,
+      proxy: getActiveProxySettings(url),
+    )) {
       return _probeGetWithRhttp(
         url,
         headers,
@@ -1200,7 +1283,7 @@ class NsfxHttpClient {
             'NSFX-HTTP', 'Network unreachable, skipping remaining probes');
       }
     } finally {
-      probeClient?.close();
+      probeClient?.close(force: true);
     }
 
     return null;
@@ -1212,6 +1295,8 @@ class NsfxHttpClient {
     DateTime deadline, {
     Duration? strictProbeTimeoutCap,
   }) async {
+    HttpClientResponse? response;
+    var drained = false;
     try {
       final timeout = _probeTimeout(
         deadline,
@@ -1228,7 +1313,7 @@ class NsfxHttpClient {
         headerTimeout: timeout,
         proxy: getActiveProxySettings(url),
       );
-      final response = responseResult.response;
+      response = responseResult.response;
       final statusCode = response.statusCode;
       final negotiatedHttpVersion = responseResult.negotiatedHttpVersion;
       final contentLength = response.contentLength;
@@ -1237,6 +1322,7 @@ class NsfxHttpClient {
       final shouldDrainBody = statusCode == 206 ||
           (contentLength >= 0 && contentLength <= 64 * 1024);
       if (shouldDrainBody) {
+        drained = true;
         try {
           await response.drain<void>().timeout(timeout);
         } catch (_) {}
@@ -1349,6 +1435,13 @@ class NsfxHttpClient {
         _logger.warning(
             'NSFX-HTTP', 'Network unreachable, skipping remaining probes');
       }
+    } finally {
+      if (response != null && !drained) {
+        try {
+          final sub = response.listen((_) {});
+          await sub.cancel();
+        } catch (_) {}
+      }
     }
 
     return null;
@@ -1357,7 +1450,10 @@ class NsfxHttpClient {
   Future<FileInfo?> _probeRange(
       String url, Map<String, String> headers, DateTime deadline, String label,
       {int? sizeHint, Duration? strictProbeTimeoutCap}) async {
-    if (_shouldUseRhttpTransport(_activeHttpPolicy)) {
+    if (_shouldUseRhttpTransport(
+      _activeHttpPolicy,
+      proxy: getActiveProxySettings(url),
+    )) {
       return _probeRangeWithRhttp(
         url,
         headers,
@@ -1497,7 +1593,7 @@ class NsfxHttpClient {
         );
       }
     } finally {
-      probeClient?.close();
+      probeClient?.close(force: true);
     }
 
     return null;
@@ -1511,6 +1607,8 @@ class NsfxHttpClient {
     int? sizeHint,
     Duration? strictProbeTimeoutCap,
   }) async {
+    HttpClientResponse? response;
+    var drained = false;
     try {
       final timeout = _probeTimeout(
         deadline,
@@ -1527,7 +1625,7 @@ class NsfxHttpClient {
         headerTimeout: timeout,
         proxy: getActiveProxySettings(url),
       );
-      final response = responseResult.response;
+      response = responseResult.response;
       final statusCode = response.statusCode;
       final negotiatedHttpVersion = responseResult.negotiatedHttpVersion;
       final contentRange = response.headers.value('content-range');
@@ -1535,6 +1633,7 @@ class NsfxHttpClient {
       final shouldDrainBody = statusCode == 206 ||
           (contentLength >= 0 && contentLength <= 64 * 1024);
       if (shouldDrainBody) {
+        drained = true;
         try {
           await response.drain<void>().timeout(timeout);
         } catch (_) {}
@@ -1638,6 +1737,13 @@ class NsfxHttpClient {
           strictProbeTimeoutCap: strictProbeTimeoutCap,
         );
       }
+    } finally {
+      if (response != null && !drained) {
+        try {
+          final sub = response.listen((_) {});
+          await sub.cancel();
+        } catch (_) {}
+      }
     }
 
     return null;
@@ -1650,7 +1756,10 @@ class NsfxHttpClient {
     String label, {
     Duration? strictProbeTimeoutCap,
   }) async {
-    if (_shouldUseRhttpTransport(_activeHttpPolicy)) {
+    if (_shouldUseRhttpTransport(
+      _activeHttpPolicy,
+      proxy: getActiveProxySettings(url),
+    )) {
       return _probeHeadWithRhttp(
         url,
         headers,
@@ -1750,7 +1859,7 @@ class NsfxHttpClient {
         );
       }
     } finally {
-      probeClient?.close();
+      probeClient?.close(force: true);
     }
 
     return null;
@@ -1763,6 +1872,7 @@ class NsfxHttpClient {
     String label, {
     Duration? strictProbeTimeoutCap,
   }) async {
+    HttpClientResponse? response;
     try {
       final timeout = _probeTimeout(
         deadline,
@@ -1776,7 +1886,7 @@ class NsfxHttpClient {
         headerTimeout: timeout,
         proxy: getActiveProxySettings(url),
       );
-      final response = responseResult.response;
+      response = responseResult.response;
       final negotiatedHttpVersion = responseResult.negotiatedHttpVersion;
 
       final statusCode = response.statusCode;
@@ -1851,6 +1961,13 @@ class NsfxHttpClient {
           strictProbeTimeoutCap: strictProbeTimeoutCap,
         );
       }
+    } finally {
+      if (response != null) {
+        try {
+          final sub = response.listen((_) {});
+          await sub.cancel();
+        } catch (_) {}
+      }
     }
 
     return null;
@@ -1888,8 +2005,10 @@ class NsfxHttpClient {
     final uri = Uri.parse(url);
 
     while (true) {
+      HttpClientRequest? pendingRequest;
       try {
-        if (_shouldUseRhttpTransport(_activeHttpPolicy)) {
+        final activeProxy = getActiveProxySettings(url);
+        if (_shouldUseRhttpTransport(_activeHttpPolicy, proxy: activeProxy)) {
           final responseResult = await _sendRhttpRequest(
             url: url,
             headers: headers,
@@ -1900,7 +2019,7 @@ class NsfxHttpClient {
                 Duration(seconds: config.connectionTimeout.clamp(5, 30)),
             idleTimeout: const Duration(seconds: 30),
             headerTimeout: _responseHeaderTimeout(),
-            proxy: getActiveProxySettings(url),
+            proxy: activeProxy,
           );
           final response = responseResult.response;
           if (_shouldFallbackHttpPolicyOnStatus(response.statusCode) &&
@@ -1919,6 +2038,7 @@ class NsfxHttpClient {
 
         final activeClient = await _ensureClient();
         final request = await activeClient.getUrl(uri);
+        pendingRequest = request;
         _applyHeaders(request, headers);
 
         if (start != null && end != null) {
@@ -1927,6 +2047,7 @@ class NsfxHttpClient {
 
         final headerTimeout = _responseHeaderTimeout();
         final response = await request.close().timeout(headerTimeout);
+        pendingRequest = null;
         if (_shouldFallbackHttpPolicyOnStatus(response.statusCode) &&
             _tryFallbackHttpPolicy(
               'GET request status ${response.statusCode}',
@@ -1942,6 +2063,9 @@ class NsfxHttpClient {
         return response;
       } catch (error, stackTrace) {
         if (error is TimeoutException) {
+          try {
+            pendingRequest?.abort(error, stackTrace);
+          } catch (_) {}
           _logger.warning(
             'NSFX-HTTP',
             'GET request timed out before response headers '
@@ -2225,7 +2349,11 @@ class _AdaptiveHostStrategyHint {
       if (next.policy == null) return current.policy;
       final currentRank = NsfxHttpClient._adaptivePolicyRank(current.policy!);
       final nextRank = NsfxHttpClient._adaptivePolicyRank(next.policy!);
-      return nextRank >= currentRank ? next.policy : current.policy;
+      if (currentRank == 0) return next.policy;
+      if (nextRank == 0) return current.policy;
+      // Lower non-zero rank (http1Only=1 < http2Only=2 < http3Only=3) is the
+      // safer downgraded protocol; preserve the more conservative downgrade.
+      return nextRank <= currentRank ? next.policy : current.policy;
     }();
 
     final mergedPolicyExpiry = () {
@@ -2547,12 +2675,17 @@ class _RhttpHttpHeaders implements HttpHeaders {
 /// Warm-host metadata cache to skip repeated size/range probes.
 class NsfxHostMetadataCache {
   static const Duration ttl = Duration(minutes: 30);
+  static const int maxEntries = 256;
   static final Map<String, _HostMetadataEntry> _entries = {};
 
   static String cacheKey(String url) {
     final uri = Uri.tryParse(url);
     if (uri == null) return url;
-    return '${uri.scheme}://${uri.host}${uri.path}';
+    final normalized = uri.replace(
+      scheme: uri.scheme.toLowerCase(),
+      host: uri.host.toLowerCase(),
+    );
+    return normalized.removeFragment().toString();
   }
 
   static FileInfo? get(String url) {
@@ -2568,9 +2701,18 @@ class NsfxHostMetadataCache {
 
   static void put(String url, FileInfo info) {
     if (info.size <= 0) return;
-    _entries[cacheKey(url)] = _HostMetadataEntry(
+    final now = DateTime.now();
+    if (_entries.length >= maxEntries) {
+      _entries.removeWhere((_, entry) => now.isAfter(entry.expiresAt));
+      while (_entries.length >= maxEntries) {
+        _entries.remove(_entries.keys.first);
+      }
+    }
+    final key = cacheKey(url);
+    _entries.remove(key);
+    _entries[key] = _HostMetadataEntry(
       info: info,
-      expiresAt: DateTime.now().add(ttl),
+      expiresAt: now.add(ttl),
     );
   }
 

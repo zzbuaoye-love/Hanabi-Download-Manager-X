@@ -42,9 +42,13 @@ internal sealed class RateLimiter
         }
     }
 
+    private const int MaxRateLimitedGrant = 64 * 1024;
+
     /// <summary>
     /// Returns how many bytes the caller may read next, never more than
     /// <paramref name="desired"/> and never zero. Waits only when the bucket is dry.
+    /// Callers should return any unused bytes via <see cref="Refund"/> after the read
+    /// so short TLS/socket reads do not leak bucket capacity.
     /// </summary>
     public async ValueTask<int> AcquireAsync(int desired, CancellationToken cancellationToken)
     {
@@ -66,7 +70,8 @@ internal sealed class RateLimiter
                 RefillLocked();
                 if (_tokens >= 1)
                 {
-                    var grant = (int)Math.Min(desired, (long)_tokens);
+                    var cappedDesired = Math.Min(desired, MaxRateLimitedGrant);
+                    var grant = (int)Math.Min(cappedDesired, (long)_tokens);
                     if (grant < 1)
                     {
                         grant = 1;
@@ -80,6 +85,28 @@ internal sealed class RateLimiter
             }
 
             await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Returns unused bytes from a previous <see cref="AcquireAsync"/> grant when
+    /// the underlying stream returned fewer bytes than requested (e.g. 16 KiB TLS records).
+    /// </summary>
+    public void Refund(int unusedBytes)
+    {
+        if (unusedBytes <= 0)
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            if (_bytesPerSecond <= 0)
+            {
+                return;
+            }
+            RefillLocked();
+            _tokens = Math.Min(_bytesPerSecond, _tokens + unusedBytes);
         }
     }
 

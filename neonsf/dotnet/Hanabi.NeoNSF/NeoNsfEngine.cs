@@ -32,16 +32,22 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
     /// entirely, so the breaker never fired on exactly the runs that needed it.
     /// </summary>
     private const double LaneStallWindowSeconds = 6;
-    private const int IdleLanePollMilliseconds = 200;
+    private const int IdleLanePollMilliseconds = 50;
 
     /// <summary>Time the first lane gets to leave slow start before it sets the yardstick.</summary>
-    private static readonly TimeSpan LaneWarmupDelay = TimeSpan.FromMilliseconds(1500);
+    private static readonly TimeSpan LaneWarmupDelay = TimeSpan.FromMilliseconds(350);
 
     /// <summary>How long a newly enabled lane gets before its effect is judged.</summary>
-    private static readonly TimeSpan LaneRampInterval = TimeSpan.FromMilliseconds(1200);
+    private static readonly TimeSpan LaneRampInterval = TimeSpan.FromMilliseconds(450);
 
-    /// <summary>Throughput gain a new lane must produce to justify keeping it.</summary>
-    private const double LaneRampGain = 1.15;
+    /// <summary>Upper cap for required aggregate gain when adding lanes.</summary>
+    private const double MaxLaneRampGain = 0.15;
+
+    /// <summary>Minimum marginal efficiency each added lane must contribute relative to per-lane average.</summary>
+    private const double MinMarginalLaneEfficiency = 0.45;
+
+    /// <summary>Lower noise floor for aggregate gain so congested links never trigger runaway scaling.</summary>
+    private const double MinLaneRampGain = 0.04;
 
     /// <summary>
     /// How long a newly enabled lane gets to deliver its first byte before it is judged a
@@ -69,6 +75,7 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Task _progressPump;
     private readonly Task _checkpointPump;
+    private int _disposed;
 
     public NeoNsfEngine(ProtocolWriter writer, int maxConcurrentTransfers = 5)
     {
@@ -139,6 +146,7 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                 return false;
             }
             control.State = TransferState.Pending;
+            control.StopMode = StopMode.None;
             previous = control.Execution;
         }
 
@@ -156,15 +164,50 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             }
         }
 
+        var abortedMode = StopMode.None;
         lock (control.Sync)
         {
-            control.Cancellation.Dispose();
-            control.Cancellation = new CancellationTokenSource();
-            control.StopMode = StopMode.None;
-            control.ResetSpeedSamples();
-            control.Execution = Task.Run(() => RunTransferAsync(control));
+            if (control.StopMode != StopMode.None)
+            {
+                abortedMode = control.StopMode;
+                if (abortedMode == StopMode.Pause)
+                {
+                    control.State = TransferState.Paused;
+                }
+                else
+                {
+                    control.State = TransferState.Cancelled;
+                    RemoveTerminalTask(control);
+                }
+            }
+            else if (control.State != TransferState.Pending)
+            {
+                return false;
+            }
+            else
+            {
+                control.Cancellation.Dispose();
+                control.Cancellation = new CancellationTokenSource();
+                control.StopMode = StopMode.None;
+                control.ResetSpeedSamples();
+                control.Execution = Task.Run(() => RunTransferAsync(control));
+                return true;
+            }
         }
-        return true;
+
+        if (abortedMode == StopMode.Pause)
+        {
+            EmitState("paused", control.Spec.TaskId);
+            return false;
+        }
+
+        if (abortedMode == StopMode.CancelAndDelete)
+        {
+            await ClearPlanAndDeleteArtifactsAsync(control, deleteTargetFile: true)
+                .ConfigureAwait(false);
+        }
+        EmitState("cancelled", control.Spec.TaskId);
+        return false;
     }
 
     private bool Stop(string taskId, StopMode mode)
@@ -250,7 +293,7 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                         // changed, the server stopped honouring ranges, or it answered
                         // with a range we did not ask for. ForceStreamMode (set by the
                         // lane) survives this and makes the replan pick a single stream.
-                        DeleteWorkArtifacts(spec);
+                        await ClearPlanAndDeleteArtifactsAsync(control).ConfigureAwait(false);
                         control.ResetProgress();
                     }
                     else if (IsPermanent(error))
@@ -268,7 +311,7 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                 }
 
                 EmitRetry(spec.TaskId, attempt + 1, lastError!.Message);
-                await Task.Delay(BackoffFor(attempt), token).ConfigureAwait(false);
+                await Task.Delay(BackoffFor(attempt, lastError), token).ConfigureAwait(false);
             }
 
             control.State = TransferState.Failed;
@@ -317,16 +360,30 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             var restored = await TransferPlan.TryLoadAsync(spec.CheckpointPath, cancellationToken)
                 .ConfigureAwait(false);
             var partialLength = new FileInfo(spec.PartialPath).Length;
+            var restoredDownloaded = restored?.DownloadedTotal() ?? -1;
+            var sizeMatches = restored is not null && (restored.Chunked
+                ? partialLength == restored.TotalBytes
+                : partialLength >= restoredDownloaded &&
+                  (restored.TotalBytes <= 0 || partialLength <= restored.TotalBytes));
             var usable = restored is not null &&
                          string.Equals(restored.Url, spec.Url, StringComparison.Ordinal) &&
                          restored.Matches(probe.TotalBytes, probe.ETag, probe.LastModified) &&
-                         (!restored.Chunked || partialLength == restored.TotalBytes);
+                         sizeMatches;
             if (!usable)
             {
                 throw new RestartFromScratchException(
                     "RESUME_STATE_INVALID: the stored checkpoint no longer matches the remote resource.");
             }
-            plan = restored!;
+            if (!restored!.Chunked && partialLength > restoredDownloaded)
+            {
+                using var truncateStream = new FileStream(
+                    spec.PartialPath,
+                    FileMode.Open,
+                    FileAccess.Write,
+                    FileShare.None);
+                truncateStream.SetLength(restoredDownloaded);
+            }
+            plan = restored;
             plan.EffectiveUrl = probe.EffectiveUrl;
             plan.RebuildPending();
         }
@@ -363,8 +420,7 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
 
         control.Plan = plan;
         control.TotalBytes = plan.TotalBytes;
-        Interlocked.Exchange(ref control.DownloadedBytes, plan.DownloadedTotal());
-        control.ResetSpeedSamples();
+        control.SetBaselineDownloaded(plan.DownloadedTotal());
 
         // Not bounded by the current chunk count any more: chunks are produced by
         // splitting as lanes come online, so the ceiling is just the configured maximum.
@@ -401,12 +457,14 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             // critical path, which is most of the latency for a small file.
             Chunk? seedChunk = null;
             Stream? seedBody = null;
+            long? seedSliceEnd = null;
             if (!hasCheckpoint && probe.HasBody)
             {
                 seedChunk = plan.TryTake();
                 if (seedChunk is not null && plan.ChunkFrontier(seedChunk) == 0)
                 {
                     seedBody = probe.TakeBody();
+                    seedSliceEnd = probe.BodySliceEnd;
                 }
                 else if (seedChunk is not null)
                 {
@@ -430,7 +488,8 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                 var lane = index;
                 var chunk = lane == 0 ? seedChunk : null;
                 var body = lane == 0 ? seedBody : null;
-                laneTasks.Add(Task.Run(() => RunLaneAsync(context, lane, chunk, body, fatal.Token)));
+                var sliceEnd = lane == 0 ? seedSliceEnd : null;
+                laneTasks.Add(Task.Run(() => RunLaneAsync(context, lane, chunk, body, sliceEnd, fatal.Token)));
             }
 
             using var ramp = CancellationTokenSource.CreateLinkedTokenSource(fatal.Token);
@@ -483,15 +542,18 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
         CancellationToken cancellationToken)
     {
         var spec = control.Spec;
-        using var request = new HttpRequestMessage(HttpMethod.Get, spec.Url);
-        ConfigureVersion(request, spec.HttpVersionPolicy);
-        ApplyRequestHeaders(request, spec);
-        request.Headers.Range = wantFullBody
-            ? new RangeHeaderValue(0, null)
-            : new RangeHeaderValue(0, 0);
-
         var client = _clients.Get(spec, 0);
-        var response = await SendAsync(client, request, spec.HeaderTimeoutSeconds, cancellationToken)
+        var response = await SendWithRedirectsAsync(
+                client,
+                spec,
+                spec.Url,
+                request =>
+                {
+                    request.Headers.Range = wantFullBody
+                        ? new RangeHeaderValue(0, null)
+                        : new RangeHeaderValue(0, 0);
+                },
+                cancellationToken)
             .ConfigureAwait(false);
 
         try
@@ -518,26 +580,39 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                     lastModified,
                     effectiveUrl,
                     HttpVersion.Version11,
-                    HttpStatusCode.OK);
+                    HttpStatusCode.OK,
+                    null);
             }
 
             if ((int)response.StatusCode >= 400)
             {
-                throw new HttpRequestException(
-                    $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}".TrimEnd(),
-                    null,
-                    response.StatusCode);
+                throw CreateHttpStatusException(response);
             }
 
             long totalBytes;
             bool supportsRanges;
+            long? bodySliceEnd = null;
+            var canReuseBody = wantFullBody;
             if (response.StatusCode == HttpStatusCode.PartialContent)
             {
-                supportsRanges = true;
-                totalBytes = response.Content.Headers.ContentRange?.Length ?? 0;
-                if (totalBytes <= 0)
+                var contentRange = response.Content.Headers.ContentRange;
+                if (contentRange?.From != 0)
                 {
-                    totalBytes = spec.ExpectedSize ?? 0;
+                    // A 206 whose byte range does not start at 0 cannot seed offset 0 and
+                    // indicates a non-conformant range implementation.
+                    supportsRanges = false;
+                    totalBytes = contentRange?.Length ?? 0;
+                    canReuseBody = false;
+                }
+                else
+                {
+                    supportsRanges = true;
+                    totalBytes = contentRange.Length ?? 0;
+                    if (contentRange.To is { } responseTo &&
+                        (totalBytes <= 0 || responseTo < totalBytes - 1))
+                    {
+                        bodySliceEnd = responseTo;
+                    }
                 }
             }
             else
@@ -545,14 +620,16 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                 // The server answered the whole entity. It may still honour ranges on a
                 // subsequent request; Accept-Ranges is the only signal available, and a
                 // chunk request that comes back 200 falls back cleanly anyway.
-                totalBytes = response.Content.Headers.ContentLength ?? spec.ExpectedSize ?? 0;
+                // Do not treat spec.ExpectedSize as authoritative when Content-Length is
+                // omitted (chunked responses): an inaccurate hint would truncate or spuriously
+                // fail the stream.
+                totalBytes = response.Content.Headers.ContentLength ?? 0;
                 supportsRanges = response.Headers.AcceptRanges.Contains("bytes");
             }
 
-            if (!wantFullBody)
+            if (!canReuseBody)
             {
-                // A one byte validation probe. Nothing to reuse, so release the
-                // connection back to the pool immediately.
+                // Nothing to reuse, so release the connection back to the pool immediately.
                 var version = response.Version;
                 var status = response.StatusCode;
                 response.Dispose();
@@ -565,7 +642,8 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                     lastModified,
                     effectiveUrl,
                     version,
-                    status);
+                    status,
+                    null);
             }
 
             var body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
@@ -578,7 +656,8 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                 lastModified,
                 effectiveUrl,
                 response.Version,
-                response.StatusCode);
+                response.StatusCode,
+                bodySliceEnd);
         }
         catch (Exception)
         {
@@ -594,21 +673,24 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
         int lane,
         Chunk? seedChunk,
         Stream? seedBody,
+        long? seedSliceEnd,
         CancellationToken cancellationToken)
     {
         var plan = context.Plan;
         var chunk = seedChunk;
         var body = seedBody;
+        var sliceEnd = seedSliceEnd;
 
         try
         {
-            while (!cancellationToken.IsCancellationRequested)
+            while (!cancellationToken.IsCancellationRequested && context.Error is null)
             {
                 if (lane >= Volatile.Read(ref context.TargetLanes))
                 {
                     // Not enabled by the governor yet, or retired because it did not earn
                     // its keep. Lane 0 is never in this state.
-                    if (Volatile.Read(ref context.BusyLanes) == 0 && plan.AllComplete())
+                    if (context.Error is not null ||
+                        (Volatile.Read(ref context.BusyLanes) == 0 && plan.AllComplete()))
                     {
                         break;
                     }
@@ -630,7 +712,7 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
 
                 if (current is null)
                 {
-                    if (Volatile.Read(ref context.BusyLanes) == 0)
+                    if (context.Error is not null || Volatile.Read(ref context.BusyLanes) == 0)
                     {
                         break;
                     }
@@ -639,11 +721,13 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                 }
 
                 var seed = body;
+                var initialSliceEnd = sliceEnd;
                 body = null;
+                sliceEnd = null;
                 Interlocked.Increment(ref context.BusyLanes);
                 try
                 {
-                    await DownloadChunkAsync(context, lane, current, seed, cancellationToken)
+                    await DownloadChunkAsync(context, lane, current, seed, initialSliceEnd, cancellationToken)
                         .ConfigureAwait(false);
                 }
                 finally
@@ -699,16 +783,22 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
 
         async Task<double> MeasureRateAsync()
         {
-            var startBytes = Interlocked.Read(ref control.DownloadedBytes);
+            // Measure wire bytes rather than 512 KiB-quantized flushed disk bytes so
+            // low-bandwidth transfers still yield an accurate baseline in 1.2s windows.
+            var startBytes = Interlocked.Read(ref control.WireBytes);
             var startTicks = Stopwatch.GetTimestamp();
             await Task.Delay(LaneRampInterval, cancellationToken).ConfigureAwait(false);
             var elapsed = (Stopwatch.GetTimestamp() - startTicks) / (double)Stopwatch.Frequency;
-            var delta = Interlocked.Read(ref control.DownloadedBytes) - startBytes;
+            var delta = Interlocked.Read(ref control.WireBytes) - startBytes;
             return elapsed > 0 ? delta / elapsed : 0;
         }
 
         bool WorthAnotherLane()
         {
+            if (context.Error is not null)
+            {
+                return false;
+            }
             var total = Volatile.Read(ref control.TotalBytes);
             if (total <= 0)
             {
@@ -721,6 +811,8 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
         try
         {
             await Task.Delay(LaneWarmupDelay, cancellationToken).ConfigureAwait(false);
+            double? carriedBaseline = null;
+            var step = 1;
 
             while (!cancellationToken.IsCancellationRequested && WorthAnotherLane())
             {
@@ -730,33 +822,50 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                     return;
                 }
 
-                var baseline = await MeasureRateAsync().ConfigureAwait(false);
+                var baseline = carriedBaseline ?? await MeasureRateAsync().ConfigureAwait(false);
+                carriedBaseline = null;
                 if (baseline <= 0 || !WorthAnotherLane())
                 {
                     continue;
                 }
 
-                var lane = target;
+                var nextStep = Math.Min(step, maxLanes - target);
+                var nextTarget = target + nextStep;
                 var slots = context.LaneFirstByteTicks;
-                if (lane < slots.Length)
+                for (var lane = target; lane < nextTarget; lane++)
                 {
-                    Volatile.Write(ref slots[lane], 0);
+                    if (lane < slots.Length)
+                    {
+                        Volatile.Write(ref slots[lane], 0);
+                    }
                 }
-                Volatile.Write(ref context.TargetLanes, target + 1);
-                control.ConnectionCount = target + 1;
+                Volatile.Write(ref context.TargetLanes, nextTarget);
+                control.ConnectionCount = nextTarget;
 
-                var streaming = await WaitForFirstByteAsync(context, lane, cancellationToken)
+                var streaming = await WaitForFirstByteAsync(context, nextTarget - 1, cancellationToken)
                     .ConfigureAwait(false);
                 var rate = streaming ? await MeasureRateAsync().ConfigureAwait(false) : 0;
 
-                if (rate >= baseline * LaneRampGain)
+                // Scale the required aggregate gain by marginal contribution per lane so
+                // high lane counts (e.g. 7->8 where max linear gain is 1.143x) remain
+                // reachable on per-connection-capped CDNs while congested links still retreat.
+                var requiredGain = Math.Clamp(
+                    MinMarginalLaneEfficiency * nextStep / target,
+                    MinLaneRampGain,
+                    MaxLaneRampGain);
+
+                if (rate >= baseline * (1.0 + requiredGain))
                 {
                     retreats = 0;
+                    carriedBaseline = rate;
+                    // Double ramp pace when adding lanes produces clear linear scaling.
+                    step = rate >= baseline * (1.0 + Math.Max(0.25, requiredGain * 2.0)) ? 2 : 1;
                     continue;
                 }
 
                 Volatile.Write(ref context.TargetLanes, target);
                 control.ConnectionCount = target;
+                step = 1;
                 retreats++;
                 if (retreats >= MaxLaneRetreats)
                 {
@@ -793,7 +902,7 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             {
                 return true;
             }
-            if (context.Plan.AllComplete())
+            if (context.Error is not null || context.Plan.AllComplete())
             {
                 return false;
             }
@@ -807,11 +916,15 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
         int lane,
         Chunk chunk,
         Stream? seedBody,
+        long? seedSliceEnd,
         CancellationToken cancellationToken)
     {
         var spec = context.Control.Spec;
+        var plan = context.Plan;
         var body = seedBody;
+        var sliceEnd = seedSliceEnd;
         HttpResponseMessage? response = null;
+        var refreshedRedirectUrl = false;
 
         for (var attempt = 0; ; attempt++)
         {
@@ -820,11 +933,31 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             {
                 if (body is null)
                 {
-                    (response, body) = await OpenChunkStreamAsync(context, lane, chunk, cancellationToken)
+                    (response, body, sliceEnd) = await OpenChunkStreamAsync(
+                            context,
+                            lane,
+                            chunk,
+                            cancellationToken)
                         .ConfigureAwait(false);
                 }
-                await PumpAsync(context, lane, chunk, body, cancellationToken).ConfigureAwait(false);
-                return;
+                var previousFrontier = plan.ChunkFrontier(chunk);
+                var completed = await PumpAsync(
+                        context,
+                        lane,
+                        chunk,
+                        body,
+                        sliceEnd,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (completed)
+                {
+                    return;
+                }
+                if (plan.ChunkFrontier(chunk) <= previousFrontier)
+                {
+                    throw new InvalidDataException("Server-capped range response made no progress.");
+                }
+                attempt = -1;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -834,25 +967,50 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             {
                 throw;
             }
+            catch (HttpRequestException error) when (
+                !refreshedRedirectUrl &&
+                error.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden or HttpStatusCode.Gone &&
+                !string.Equals(plan.EffectiveUrl, spec.Url, StringComparison.Ordinal))
+            {
+                // Presigned CDN/object-store URLs can expire mid-transfer; re-probe the
+                // original URL once to obtain a fresh redirected location.
+                refreshedRedirectUrl = true;
+                EmitSegmentRetry(spec.TaskId, lane, attempt + 1, $"{error.Message} (refreshing redirect)");
+                using var refreshed = await ProbeAsync(
+                        context.Control,
+                        wantFullBody: false,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (plan.TotalBytes > 0 &&
+                    !plan.Matches(refreshed.TotalBytes, refreshed.ETag, refreshed.LastModified))
+                {
+                    throw new ValidatorChangedException(
+                        "RESUME_VALIDATOR_CHANGED: the remote resource changed while refreshing redirect URL.");
+                }
+                plan.EffectiveUrl = refreshed.EffectiveUrl;
+                _clients.RecycleLane(spec, lane);
+                attempt = -1;
+            }
             catch (Exception error) when (attempt < spec.MaxSegmentRetries && !IsPermanent(error))
             {
                 EmitSegmentRetry(spec.TaskId, lane, attempt + 1, error.Message);
                 // Drop this lane's pooled socket so the retry re-resolves and usually
                 // lands on a different edge instead of retrying the same bad path.
                 _clients.RecycleLane(spec, lane);
-                await Task.Delay(BackoffFor(attempt), cancellationToken).ConfigureAwait(false);
+                await Task.Delay(BackoffFor(attempt, error), cancellationToken).ConfigureAwait(false);
             }
             finally
             {
                 body?.Dispose();
                 body = null;
+                sliceEnd = null;
                 response?.Dispose();
                 response = null;
             }
         }
     }
 
-    private async Task<(HttpResponseMessage Response, Stream Body)> OpenChunkStreamAsync(
+    private async Task<(HttpResponseMessage Response, Stream Body, long? SliceEnd)> OpenChunkStreamAsync(
         TransferContext context,
         int lane,
         Chunk chunk,
@@ -869,31 +1027,30 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             end = chunk.End;
         }
 
-        using var request = new HttpRequestMessage(HttpMethod.Get, plan.EffectiveUrl);
-        ConfigureVersion(request, spec.HttpVersionPolicy);
-        ApplyRequestHeaders(request, spec);
-
-        var ranged = start > 0 || end != Chunk.Unbounded;
-        if (ranged)
-        {
-            request.Headers.Range = end == Chunk.Unbounded
-                ? new RangeHeaderValue(start, null)
-                : new RangeHeaderValue(start, end);
-            ApplyIfRange(request, plan.EntityTag, plan.LastModified);
-        }
-
+        var ranged = plan.Chunked || start > 0;
         var client = _clients.Get(spec, lane);
-        var response = await SendAsync(client, request, spec.HeaderTimeoutSeconds, cancellationToken)
+        var response = await SendWithRedirectsAsync(
+                client,
+                spec,
+                plan.EffectiveUrl,
+                request =>
+                {
+                    if (ranged)
+                    {
+                        request.Headers.Range = end == Chunk.Unbounded
+                            ? new RangeHeaderValue(start, null)
+                            : new RangeHeaderValue(start, end);
+                        ApplyIfRange(request, plan.EntityTag, plan.LastModified);
+                    }
+                },
+                cancellationToken)
             .ConfigureAwait(false);
 
         try
         {
             if ((int)response.StatusCode >= 400)
             {
-                throw new HttpRequestException(
-                    $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}".TrimEnd(),
-                    null,
-                    response.StatusCode);
+                throw CreateHttpStatusException(response);
             }
 
             if (ranged && response.StatusCode == HttpStatusCode.OK)
@@ -910,17 +1067,23 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                 }
             }
 
+            long? sliceEnd = null;
             if (response.StatusCode == HttpStatusCode.PartialContent)
             {
                 var contentRange = response.Content.Headers.ContentRange;
-                var boundedEnd = end == Chunk.Unbounded ? contentRange?.To : end;
                 if (contentRange?.From != start ||
-                    contentRange.To != boundedEnd ||
-                    (plan.TotalBytes > 0 && contentRange.Length != plan.TotalBytes))
+                    contentRange.To is not { } responseTo ||
+                    responseTo < start ||
+                    (end != Chunk.Unbounded && responseTo > end) ||
+                    (plan.TotalBytes > 0 && contentRange.Length is not null && contentRange.Length != plan.TotalBytes))
                 {
                     throw new RangeValidationException(
                         $"RANGE_RESPONSE_INVALID: expected {start}-{(end == Chunk.Unbounded ? "" : end)}" +
                         $"/{plan.TotalBytes}, got {contentRange?.ToString() ?? "none"}.");
+                }
+                if (end == Chunk.Unbounded || responseTo < end)
+                {
+                    sliceEnd = responseTo;
                 }
             }
 
@@ -934,7 +1097,7 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             }
 
             var body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            return (response, body);
+            return (response, body, sliceEnd);
         }
         catch (Exception)
         {
@@ -943,12 +1106,17 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
         }
     }
 
-    /// <summary>Reads one chunk's stream into the target file.</summary>
-    private async Task PumpAsync(
+    /// <summary>
+    /// Reads one chunk's stream into the target file. Returns true when the chunk is
+    /// finished or truncated by a split, or false when a server-capped 206 slice ended
+    /// cleanly with more bytes remaining in the chunk.
+    /// </summary>
+    private async Task<bool> PumpAsync(
         TransferContext context,
         int lane,
         Chunk chunk,
         Stream body,
+        long? sliceEnd,
         CancellationToken cancellationToken)
     {
         var control = context.Control;
@@ -963,7 +1131,7 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
         var windowStart = Stopwatch.GetTimestamp();
         var windowBytes = 0L;
 
-        using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
         async ValueTask<bool> FlushAsync()
         {
@@ -996,7 +1164,6 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             writeOffset += granted;
             Interlocked.Add(ref control.DownloadedBytes, granted);
             control.MarkCheckpointDirty();
-            windowBytes += granted;
 
             var surplus = filled - granted;
             filled = 0;
@@ -1021,20 +1188,40 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                 }
 
                 var budget = await _limiter.AcquireAsync(capacity, cancellationToken).ConfigureAwait(false);
-
-                readTimeout.CancelAfter(TimeSpan.FromSeconds(spec.ReadTimeoutSeconds));
-                int read;
+                var read = 0;
                 try
                 {
-                    read = await body.ReadAsync(buffer.AsMemory(filled, budget), readTimeout.Token)
-                        .ConfigureAwait(false);
+                    readTimeout.CancelAfter(TimeSpan.FromSeconds(spec.ReadTimeoutSeconds));
+                    try
+                    {
+                        read = await body.ReadAsync(buffer.AsMemory(filled, budget), readTimeout.Token)
+                            .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                    {
+                        throw new TimeoutException(
+                            $"No data received for {spec.ReadTimeoutSeconds}s.");
+                    }
+                    finally
+                    {
+                        readTimeout.CancelAfter(Timeout.InfiniteTimeSpan);
+                        if (!readTimeout.TryReset())
+                        {
+                            readTimeout.Dispose();
+                            readTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        }
+                    }
                 }
-                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                finally
                 {
-                    throw new TimeoutException(
-                        $"No data received for {spec.ReadTimeoutSeconds}s.");
+                    // SslStream returns at most one TLS record (~16 KiB) per ReadAsync even
+                    // when a larger budget was acquired. Refund unused tokens immediately.
+                    var unused = budget - read;
+                    if (unused > 0)
+                    {
+                        _limiter.Refund(unused);
+                    }
                 }
-                readTimeout.CancelAfter(Timeout.InfiniteTimeSpan);
 
                 if (read > 0)
                 {
@@ -1047,6 +1234,7 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                 }
 
                 filled += read;
+                windowBytes += read;
                 Interlocked.Add(ref control.WireBytes, read);
 
                 if (filled >= WriteBufferSize)
@@ -1074,37 +1262,55 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
         }
         finally
         {
+            readTimeout.Dispose();
             ArrayPool<byte>.Shared.Return(buffer);
         }
 
         if (truncated)
         {
-            return;
+            return true;
         }
 
         lock (plan.Sync)
         {
             if (chunk.End == Chunk.Unbounded)
             {
+                if (sliceEnd is { } capped && writeOffset == capped + 1)
+                {
+                    return false;
+                }
                 // Unknown length stream: EOF defines the size.
-                chunk.End = writeOffset > 0 ? writeOffset - 1 : 0;
+                chunk.End = writeOffset > 0 ? writeOffset - 1 : Chunk.Empty;
                 plan.TotalBytes = writeOffset;
                 control.TotalBytes = writeOffset;
-                return;
+                return true;
             }
         }
 
-        if (!plan.IsChunkComplete(chunk))
+        if (plan.IsChunkComplete(chunk))
         {
-            var frontier = plan.ChunkFrontier(chunk);
-            var end = plan.ChunkEnd(chunk);
-            throw new InvalidDataException(
-                $"Connection closed early: {frontier - chunk.Start}/{end - chunk.Start + 1} bytes of the range.");
+            return true;
         }
+
+        var frontier = plan.ChunkFrontier(chunk);
+        if (sliceEnd is { } expectedSliceEnd && frontier == expectedSliceEnd + 1)
+        {
+            return false;
+        }
+
+        var end = plan.ChunkEnd(chunk);
+        throw new InvalidDataException(
+            $"Connection closed early: {frontier - chunk.Start}/{end - chunk.Start + 1} bytes of the range.");
     }
 
-    private static void ThrowIfLaneStalled(TransferContext context, double laneBytesPerSecond)
+    private void ThrowIfLaneStalled(TransferContext context, double laneBytesPerSecond)
     {
+        if (_limiter.BytesPerSecond > 0)
+        {
+            // Under an active user speed limit, FIFO token grants naturally skew across
+            // lanes; do not kill healthy lanes for respecting the global cap.
+            return;
+        }
         var busy = Volatile.Read(ref context.BusyLanes);
         if (busy < 2)
         {
@@ -1148,13 +1354,31 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             var actual = await ComputeSha256Async(spec.PartialPath, cancellationToken).ConfigureAwait(false);
             if (!string.Equals(actual, expected, StringComparison.Ordinal))
             {
-                DeleteWorkArtifacts(spec);
+                await ClearPlanAndDeleteArtifactsAsync(control).ConfigureAwait(false);
                 throw new ChecksumMismatchException(
                     $"CHECKSUM_MISMATCH: expected {expected}, computed {actual}.");
             }
         }
 
-        File.Move(spec.PartialPath, spec.FilePath, overwrite: true);
+        // Prevent CheckpointLoopAsync from re-creating .neonsf.state after we delete it.
+        await control.CheckpointGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            control.Plan = null;
+            Interlocked.Exchange(ref control.CheckpointDirty, 0);
+        }
+        finally
+        {
+            control.CheckpointGate.Release();
+        }
+
+        if (plan.Chunked)
+        {
+            SparseFile.TryClearSparse(spec.PartialPath);
+        }
+
+        await MoveFileWithRetryAsync(spec.PartialPath, spec.FilePath, cancellationToken)
+            .ConfigureAwait(false);
         TryDelete(spec.CheckpointPath);
         TryDelete(spec.CheckpointTempPath);
 
@@ -1168,25 +1392,54 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
 
     private async Task FinishCancellationAsync(TransferControl control)
     {
-        var mode = control.StopMode;
         var spec = control.Spec;
+        StopMode mode;
+        lock (control.Sync)
+        {
+            mode = control.StopMode;
+        }
 
         if (mode == StopMode.Pause)
         {
             Interlocked.Exchange(ref control.CheckpointDirty, 0);
             await SaveCheckpointAsync(control).ConfigureAwait(false);
-            control.State = TransferState.Paused;
-            EmitState("paused", spec.TaskId);
-            return;
+
+            // Re-check StopMode: a Cancel may have arrived while saving the checkpoint.
+            lock (control.Sync)
+            {
+                if (control.StopMode == StopMode.Pause)
+                {
+                    control.State = TransferState.Paused;
+                    EmitState("paused", spec.TaskId);
+                    return;
+                }
+                mode = control.StopMode;
+            }
         }
 
         if (mode == StopMode.CancelAndDelete)
         {
-            DeleteWorkArtifacts(spec);
-            TryDelete(spec.FilePath);
+            await ClearPlanAndDeleteArtifactsAsync(control, deleteTargetFile: true)
+                .ConfigureAwait(false);
         }
-        control.State = TransferState.Cancelled;
-        RemoveTerminalTask(control);
+        else
+        {
+            await control.CheckpointGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                control.Plan = null;
+                Interlocked.Exchange(ref control.CheckpointDirty, 0);
+            }
+            finally
+            {
+                control.CheckpointGate.Release();
+            }
+        }
+        lock (control.Sync)
+        {
+            control.State = TransferState.Cancelled;
+            RemoveTerminalTask(control);
+        }
         EmitState("cancelled", spec.TaskId);
     }
 
@@ -1246,15 +1499,14 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
     /// <summary>Writes the checkpoint under the task's gate. Never throws.</summary>
     private static async Task<bool> SaveCheckpointAsync(TransferControl control)
     {
-        var plan = control.Plan;
-        if (plan is null)
-        {
-            return true;
-        }
-
         await control.CheckpointGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            var plan = control.Plan;
+            if (plan is null)
+            {
+                return true;
+            }
             await plan.SaveAsync(
                     control.Spec.CheckpointPath,
                     control.Spec.CheckpointTempPath,
@@ -1275,6 +1527,108 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             control.CheckpointGate.Release();
         }
     }
+
+    private static async Task ClearPlanAndDeleteArtifactsAsync(
+        TransferControl control,
+        bool deleteTargetFile = false)
+    {
+        await control.CheckpointGate.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            control.Plan = null;
+            Interlocked.Exchange(ref control.CheckpointDirty, 0);
+            DeleteWorkArtifacts(control.Spec);
+            if (deleteTargetFile)
+            {
+                TryDelete(control.Spec.FilePath);
+            }
+        }
+        finally
+        {
+            control.CheckpointGate.Release();
+        }
+    }
+
+    private static async Task MoveFileWithRetryAsync(
+        string sourcePath,
+        string destinationPath,
+        CancellationToken cancellationToken)
+    {
+        const int maxAttempts = 5;
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.Move(sourcePath, destinationPath, overwrite: true);
+                return;
+            }
+            catch (Exception error) when (
+                attempt < maxAttempts - 1 &&
+                error is IOException or UnauthorizedAccessException &&
+                error is not DirectoryNotFoundException &&
+                !IsDiskFull(error))
+            {
+                // Transient Windows Defender / Search Indexer handle locks on newly closed files.
+                await Task.Delay(50 * (1 << attempt), cancellationToken).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private static async Task<HttpResponseMessage> SendWithRedirectsAsync(
+        HttpClient client,
+        TransferSpec spec,
+        string initialUrl,
+        Action<HttpRequestMessage>? configureRequest,
+        CancellationToken cancellationToken)
+    {
+        const int maxRedirects = 10;
+        var currentUrl = initialUrl;
+
+        for (var hop = 0; ; hop++)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, currentUrl);
+            ConfigureVersion(request, spec.HttpVersionPolicy);
+            ApplyRequestHeaders(request, spec, currentUrl);
+            configureRequest?.Invoke(request);
+
+            var response = await SendAsync(client, request, spec.HeaderTimeoutSeconds, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (IsRedirectStatus(response.StatusCode) &&
+                response.Headers.Location is { } location)
+            {
+                if (hop >= maxRedirects)
+                {
+                    response.Dispose();
+                    throw new HttpRequestException(
+                        $"Too many redirects (>{maxRedirects}) while requesting {initialUrl}.");
+                }
+
+                var currentUri = response.RequestMessage?.RequestUri ?? new Uri(currentUrl);
+                var nextUri = location.IsAbsoluteUri ? location : new Uri(currentUri, location);
+                if (!nextUri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase) &&
+                    !nextUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase))
+                {
+                    response.Dispose();
+                    throw new HttpRequestException(
+                        $"Unsupported redirect scheme '{nextUri.Scheme}'.");
+                }
+
+                response.Dispose();
+                currentUrl = nextUri.ToString();
+                continue;
+            }
+
+            return response;
+        }
+    }
+
+    private static bool IsRedirectStatus(HttpStatusCode status) =>
+        status is HttpStatusCode.MovedPermanently
+            or HttpStatusCode.Found
+            or HttpStatusCode.SeeOther
+            or HttpStatusCode.TemporaryRedirect
+            or HttpStatusCode.PermanentRedirect;
 
     private static async Task<HttpResponseMessage> SendAsync(
         HttpClient client,
@@ -1297,11 +1651,19 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
         }
     }
 
-    private static void ApplyRequestHeaders(HttpRequestMessage request, TransferSpec spec)
+    private static void ApplyRequestHeaders(
+        HttpRequestMessage request,
+        TransferSpec spec,
+        string? targetUrl = null)
     {
+        var stripCredentials = targetUrl is not null && !IsSameOrigin(spec.Url, targetUrl);
         foreach (var header in spec.Headers)
         {
             if (IsReservedHeader(header.Key))
+            {
+                continue;
+            }
+            if (stripCredentials && IsCredentialHeader(header.Key))
             {
                 continue;
             }
@@ -1312,6 +1674,28 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
         request.Headers.AcceptEncoding.Clear();
         request.Headers.AcceptEncoding.Add(new StringWithQualityHeaderValue("identity"));
     }
+
+    private static bool IsSameOrigin(string originUrl, string targetUrl)
+    {
+        if (string.Equals(originUrl, targetUrl, StringComparison.Ordinal))
+        {
+            return true;
+        }
+        if (!Uri.TryCreate(originUrl, UriKind.Absolute, out var origin) ||
+            !Uri.TryCreate(targetUrl, UriKind.Absolute, out var target))
+        {
+            return false;
+        }
+        return string.Equals(origin.Scheme, target.Scheme, StringComparison.OrdinalIgnoreCase) &&
+               string.Equals(origin.Host, target.Host, StringComparison.OrdinalIgnoreCase) &&
+               origin.Port == target.Port;
+    }
+
+    private static bool IsCredentialHeader(string name) =>
+        name.Equals("authorization", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("proxy-authorization", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("cookie", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("cookie2", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsReservedHeader(string name) =>
         name.Equals("content-length", StringComparison.OrdinalIgnoreCase) ||
@@ -1329,8 +1713,11 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
 
     private static void ApplyIfRange(HttpRequestMessage request, string? entityTag, string? lastModified)
     {
+        // RFC 9110 §13.1.5: weak ETags (W/"...") are forbidden in If-Range and cause
+        // compliant servers to ignore the range and return 200 OK.
         if (!string.IsNullOrWhiteSpace(entityTag) &&
-            EntityTagHeaderValue.TryParse(entityTag, out var parsedEntityTag))
+            EntityTagHeaderValue.TryParse(entityTag, out var parsedEntityTag) &&
+            !parsedEntityTag.IsWeak)
         {
             request.Headers.IfRange = new RangeConditionHeaderValue(parsedEntityTag);
             return;
@@ -1351,7 +1738,7 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
 
     private static bool ValidatorMatches(TransferPlan plan, string? entityTag, string? lastModified)
     {
-        if (!string.IsNullOrWhiteSpace(plan.EntityTag))
+        if (TransferPlan.IsStrongEntityTag(plan.EntityTag))
         {
             // A weak validator legitimately changes representation between requests, so
             // only strong tags are treated as a hard mismatch.
@@ -1399,9 +1786,24 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             or ValidatorChangedException
             or RangeValidationException;
 
+    private static bool IsDiskFull(Exception error)
+    {
+        if (error is not IOException io)
+        {
+            return false;
+        }
+        const int errorDiskFull = unchecked((int)0x80070070);
+        const int errorHandleDiskFull = unchecked((int)0x80070027);
+        return io.HResult is errorDiskFull or errorHandleDiskFull;
+    }
+
     private static bool IsPermanent(Exception error)
     {
-        if (error is ChecksumMismatchException)
+        if (error is ChecksumMismatchException or UnauthorizedAccessException or DirectoryNotFoundException)
+        {
+            return true;
+        }
+        if (IsDiskFull(error))
         {
             return true;
         }
@@ -1415,8 +1817,35 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                status != HttpStatusCode.TooManyRequests;
     }
 
-    private static TimeSpan BackoffFor(int attempt) =>
-        TimeSpan.FromMilliseconds(Math.Min(5000, 250 * (1 << Math.Min(attempt, 5))));
+    private static TimeSpan BackoffFor(int attempt, Exception? error = null)
+    {
+        var baseDelay = TimeSpan.FromMilliseconds(Math.Min(5000, 250 * (1 << Math.Min(attempt, 5))));
+        if (error is RetryableHttpException { RetryAfter: { } retryAfter } && retryAfter > baseDelay)
+        {
+            return retryAfter;
+        }
+        return baseDelay;
+    }
+
+    private static HttpRequestException CreateHttpStatusException(HttpResponseMessage response)
+    {
+        var message = $"HTTP {(int)response.StatusCode} {response.ReasonPhrase}".TrimEnd();
+        TimeSpan? retryAfter = null;
+        if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable &&
+            response.Headers.RetryAfter is { } header)
+        {
+            TimeSpan? raw = header.Delta ??
+                (header.Date is { } date ? date - DateTimeOffset.UtcNow : null);
+            if (raw is { } parsed && parsed > TimeSpan.Zero)
+            {
+                var clampedMs = Math.Clamp(parsed.TotalMilliseconds, 250, 30_000);
+                retryAfter = TimeSpan.FromMilliseconds(clampedMs);
+            }
+        }
+        return retryAfter is not null
+            ? new RetryableHttpException(message, response.StatusCode, retryAfter)
+            : new HttpRequestException(message, null, response.StatusCode);
+    }
 
     private static void EnsureParentDirectory(string filePath)
     {
@@ -1429,16 +1858,11 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
 
     private static void CreatePreallocated(string path, long length)
     {
-        using (new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
-        {
-        }
-
+        using var target = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
         // Must happen while the file is still empty: NTFS would otherwise zero-fill the
         // gap between ValidDataLength and the first high offset write, which for parallel
         // ranges is very nearly the whole file.
-        SparseFile.TryMarkSparse(path);
-
-        using var target = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None);
+        SparseFile.TryMarkSparse(target.SafeFileHandle);
         target.SetLength(length);
     }
 
@@ -1534,29 +1958,35 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
     private void EmitProgress(TransferControl control)
     {
         var now = Stopwatch.GetTimestamp();
-        var downloaded = Interlocked.Read(ref control.DownloadedBytes);
-        var lastTicks = control.LastSampleTicks;
-        var elapsed = (now - lastTicks) / (double)Stopwatch.Frequency;
-        if (elapsed <= 0)
-        {
-            return;
-        }
+        long downloaded;
+        double rawInstantBps;
+        double smoothed;
 
-        var rawInstantBps = (downloaded - control.LastSampleBytes) / elapsed;
-        if (rawInstantBps < 0)
+        lock (control.SpeedSync)
         {
-            rawInstantBps = 0;
+            downloaded = Interlocked.Read(ref control.DownloadedBytes);
+            var elapsed = (now - control.LastSampleTicks) / (double)Stopwatch.Frequency;
+            if (elapsed <= 0)
+            {
+                return;
+            }
+
+            rawInstantBps = (downloaded - control.LastSampleBytes) / elapsed;
+            if (rawInstantBps < 0)
+            {
+                rawInstantBps = 0;
+            }
+            var alpha = 1 - Math.Exp(-elapsed / 0.75);
+            control.SmoothedBps = control.SmoothedBps <= 0
+                ? rawInstantBps
+                : control.SmoothedBps + (alpha * (rawInstantBps - control.SmoothedBps));
+            control.LastSampleTicks = now;
+            control.LastSampleBytes = downloaded;
+            smoothed = control.SmoothedBps;
         }
-        var alpha = 1 - Math.Exp(-elapsed / 0.75);
-        control.SmoothedBps = control.SmoothedBps <= 0
-            ? rawInstantBps
-            : control.SmoothedBps + (alpha * (rawInstantBps - control.SmoothedBps));
-        control.LastSampleTicks = now;
-        control.LastSampleBytes = downloaded;
 
         var activeTicks = control.CurrentActiveTicks();
         var averageBps = AverageBytesPerSecond(Interlocked.Read(ref control.WireBytes), activeTicks);
-        var smoothed = control.SmoothedBps;
 
         _writer.Write(writer =>
         {
@@ -1624,30 +2054,38 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         _shutdown.Cancel();
 
+        var executions = new List<Task>();
         foreach (var control in _tasks.Values)
         {
-            control.StopMode = StopMode.Pause;
-            try
+            lock (control.Sync)
             {
-                control.Cancellation.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
+                control.StopMode = StopMode.Pause;
+                try
+                {
+                    control.Cancellation.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+                if (control.Execution is { } execution)
+                {
+                    executions.Add(execution);
+                }
             }
         }
 
-        foreach (var control in _tasks.Values)
+        if (executions.Count > 0)
         {
-            var execution = control.Execution;
-            if (execution is null)
-            {
-                continue;
-            }
             try
             {
-                await execution.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+                await Task.WhenAll(executions).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
             }
             catch (Exception)
             {
@@ -1678,7 +2116,7 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
 
         try
         {
-            await Task.WhenAll(_progressPump, _checkpointPump).WaitAsync(TimeSpan.FromSeconds(3))
+            await Task.WhenAll(_progressPump, _checkpointPump).WaitAsync(TimeSpan.FromSeconds(2))
                 .ConfigureAwait(false);
         }
         catch (Exception)
@@ -1696,6 +2134,8 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
         public TransferSpec Spec { get; } = spec;
 
         public object Sync { get; } = new();
+
+        public object SpeedSync { get; } = new();
 
         public CancellationTokenSource Cancellation = new();
 
@@ -1757,16 +2197,29 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
 
         public void ResetSpeedSamples()
         {
-            LastSampleTicks = Stopwatch.GetTimestamp();
-            LastSampleBytes = Interlocked.Read(ref DownloadedBytes);
-            SmoothedBps = 0;
+            lock (SpeedSync)
+            {
+                LastSampleTicks = Stopwatch.GetTimestamp();
+                LastSampleBytes = Interlocked.Read(ref DownloadedBytes);
+                SmoothedBps = 0;
+            }
+        }
+
+        public void SetBaselineDownloaded(long bytes)
+        {
+            lock (SpeedSync)
+            {
+                Interlocked.Exchange(ref DownloadedBytes, bytes);
+                LastSampleTicks = Stopwatch.GetTimestamp();
+                LastSampleBytes = bytes;
+                SmoothedBps = 0;
+            }
         }
 
         public void ResetProgress()
         {
-            Interlocked.Exchange(ref DownloadedBytes, 0);
             Plan = null;
-            ResetSpeedSamples();
+            SetBaselineDownloaded(0);
         }
 
         public void MarkCheckpointDirty() => Interlocked.Exchange(ref CheckpointDirty, 1);
@@ -1847,15 +2300,15 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
                 }
             }
 
-            if (isFatal)
+            // Always cancel the attempt token once an unhandled lane error escapes
+            // DownloadChunkAsync: the abandoned chunk is incomplete and un-requeued, so
+            // leaving inactive lanes or the governor running would deadlock ExecuteAsync.
+            try
             {
-                try
-                {
-                    _fatal.Cancel();
-                }
-                catch (ObjectDisposedException)
-                {
-                }
+                _fatal.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
             }
         }
     }
@@ -1873,7 +2326,8 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             string? lastModified,
             string effectiveUrl,
             Version httpVersion,
-            HttpStatusCode statusCode)
+            HttpStatusCode statusCode,
+            long? bodySliceEnd)
         {
             Response = response;
             _body = body;
@@ -1884,6 +2338,7 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
             EffectiveUrl = effectiveUrl;
             HttpVersion = httpVersion;
             StatusCode = statusCode;
+            BodySliceEnd = bodySliceEnd;
         }
 
         public HttpResponseMessage? Response { get; }
@@ -1901,6 +2356,8 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
         public Version HttpVersion { get; }
 
         public HttpStatusCode StatusCode { get; }
+
+        public long? BodySliceEnd { get; }
 
         public bool HasBody => _body is not null;
 
@@ -1952,4 +2409,13 @@ internal sealed class NeoNsfEngine : IAsyncDisposable
     private sealed class RestartFromScratchException(string message) : IOException(message);
 
     private sealed class LaneStalledException(string message) : IOException(message);
+
+    private sealed class RetryableHttpException(
+        string message,
+        HttpStatusCode statusCode,
+        TimeSpan? retryAfter)
+        : HttpRequestException(message, null, statusCode)
+    {
+        public TimeSpan? RetryAfter { get; } = retryAfter;
+    }
 }

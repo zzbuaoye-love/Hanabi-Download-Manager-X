@@ -31,6 +31,67 @@ internal static partial class SparseFile
         out uint bytesReturned,
         IntPtr overlapped);
 
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool DeviceIoControl(
+        SafeFileHandle device,
+        uint controlCode,
+        ref byte inBuffer,
+        uint inBufferSize,
+        IntPtr outBuffer,
+        uint outBufferSize,
+        out uint bytesReturned,
+        IntPtr overlapped);
+
+    /// <summary>
+    /// Best-effort. Marks an existing synchronous handle as NTFS sparse so preallocated
+    /// writes at high offsets do not stall on zero-fill.
+    /// </summary>
+    public static bool TryMarkSparse(SafeFileHandle handle)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        try
+        {
+            return DeviceIoControl(
+                handle,
+                FsctlSetSparse,
+                IntPtr.Zero,
+                0,
+                IntPtr.Zero,
+                0,
+                out _,
+                IntPtr.Zero);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Best-effort. Clears the NTFS sparse flag once all byte ranges have been written.
+    /// </summary>
+    public static bool TryClearSparse(string path)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        try
+        {
+            return SetSparseWindows(path, sparse: false);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     /// <summary>
     /// Best-effort. Returns false on non-Windows, on non-NTFS volumes, and on any
     /// failure — the download is still correct without it, just slower to start.
@@ -44,7 +105,7 @@ internal static partial class SparseFile
 
         try
         {
-            return MarkSparseWindows(path);
+            return SetSparseWindows(path, sparse: true);
         }
         catch (Exception)
         {
@@ -53,7 +114,7 @@ internal static partial class SparseFile
     }
 
     [SupportedOSPlatform("windows")]
-    private static bool MarkSparseWindows(string path)
+    private static bool SetSparseWindows(string path, bool sparse)
     {
         // Opened synchronously on purpose: DeviceIoControl with a null OVERLAPPED
         // against a FILE_FLAG_OVERLAPPED handle is not valid, and the download
@@ -64,11 +125,12 @@ internal static partial class SparseFile
             FileAccess.Write,
             FileShare.ReadWrite,
             FileOptions.None);
+        byte flag = sparse ? (byte)1 : (byte)0;
         return DeviceIoControl(
             handle,
             FsctlSetSparse,
-            IntPtr.Zero,
-            0,
+            ref flag,
+            1,
             IntPtr.Zero,
             0,
             out _,

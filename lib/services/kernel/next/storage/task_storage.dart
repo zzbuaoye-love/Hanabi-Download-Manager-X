@@ -1,5 +1,7 @@
 import 'dart:convert';
+import '../../protected_storage.dart';
 import 'dart:io';
+import 'dart:isolate';
 import 'package:path/path.dart' as path;
 import '../models/task.dart';
 import '../models/segment.dart';
@@ -14,7 +16,10 @@ class TaskStorage {
   bool _initialized = false;
   Future<void> _writeQueue = Future.value();
 
-  Future<void> init() async {
+  Future<void>? _initialization;
+  Future<void> init() => _initialization ??= _initialize();
+
+  Future<void> _initialize() async {
     if (_initialized) return;
 
     final home = _homePath ??
@@ -36,11 +41,17 @@ class TaskStorage {
       await _storageDir.create(recursive: true);
     }
 
+    for (final target in [_tasksFile, _configFile]) {
+      for (final suffix in ['', '.tmp', '.bak', '.corrupt']) {
+        await ProtectedStorage.migrate(File('${target.path}$suffix'));
+      }
+    }
     // 进行崩溃恢复与残留文件清理
     await _recoverJsonFile(_tasksFile, label: 'tasks');
     await _recoverJsonFile(_configFile, label: 'config');
     await _recoverJsonFile(_hostStrategiesFile, label: 'host_strategies');
 
+    await _deleteIfExists(File('${_tasksFile.path}.checkpoint.tmp'));
     _initialized = true;
   }
 
@@ -116,6 +127,23 @@ class TaskStorage {
     final json = await _readJsonMapWithRecovery(_tasksFile, label: 'tasks');
     if (json == null) return {};
 
+    final checkpoint = File('${_tasksFile.path}.checkpoint');
+    final progress = await _tryReadJsonMap(checkpoint);
+    if (progress != null) {
+      for (final entry in progress.entries) {
+        final previous = json[entry.key];
+        final next = entry.value;
+        if (previous is Map &&
+            next is Map &&
+            previous['id'] == next['id'] &&
+            previous['url'] == next['url'] &&
+            previous['filepath'] == next['filepath'] &&
+            const {'pending', 'downloading', 'merging'}
+                .contains(previous['status'])) {
+          json[entry.key] = next;
+        }
+      }
+    }
     final tasks = <String, Task>{};
     for (final entry in json.entries) {
       try {
@@ -131,6 +159,40 @@ class TaskStorage {
     return tasks;
   }
 
+  int _fullSaveGeneration = 0;
+  bool _checkpointInFlight = false;
+
+  /// A periodic progress checkpoint contains only active tasks. Explicit
+  /// lifecycle writes still commit the complete task set before acknowledging.
+  Future<void> checkpointActiveTasks(Map<String, Task> tasks) async {
+    if (_checkpointInFlight) return;
+    _checkpointInFlight = true;
+    final generation = _fullSaveGeneration;
+    try {
+      final active = <String, dynamic>{
+        for (final task in tasks.values)
+          if (task.status == TaskStatus.downloading ||
+              task.status == TaskStatus.pending ||
+              task.status == TaskStatus.merging)
+            task.id: _taskToJson(task),
+      };
+      await _enqueueWrite(() async {
+        if (generation != _fullSaveGeneration) return;
+        await init();
+        final checkpoint = File('${_tasksFile.path}.checkpoint');
+        final temp = File('${checkpoint.path}.tmp');
+        await temp.writeAsString(ProtectedStorage.encode(jsonEncode(active)),
+            flush: true);
+        await temp.rename(checkpoint.path);
+      });
+    } finally {
+      _checkpointInFlight = false;
+    }
+  }
+
+  Map<String, dynamic>? _pendingSnapshot;
+  Future<void>? _pendingWrite;
+
   Future<void> saveTasks(Map<String, Task> tasks) async {
     // Capture an immutable point-in-time snapshot before the write is queued.
     // Active download tasks keep mutating while an earlier atomic write is in
@@ -141,10 +203,19 @@ class TaskStorage {
       json[entry.key] = _taskToJson(entry.value);
     }
 
-    await _enqueueWrite(() async {
+    _fullSaveGeneration++;
+    _pendingSnapshot = json;
+    await (_pendingWrite ??= _enqueueWrite(() async {
+      final latest = _pendingSnapshot;
+      _pendingSnapshot = null;
+      _pendingWrite = null;
+      if (latest == null) return;
       await init();
-      await _writeJsonAtomic(_tasksFile, json);
-    });
+      final checkpoint = File('${_tasksFile.path}.checkpoint');
+      // If interrupted here recovery falls back to the last complete snapshot.
+      if (await checkpoint.exists()) await checkpoint.delete();
+      await _writeJsonAtomic(_tasksFile, latest);
+    }));
   }
 
   Future<NsfxConfig> loadConfig() async {
@@ -213,16 +284,20 @@ class TaskStorage {
   }
 
   Future<void> clearAll() async {
-    await init();
-
-    if (await _tasksFile.exists()) {
-      await _tasksFile.delete();
-    }
-    await _deleteIfExists(File('${_tasksFile.path}.tmp'));
-    await _deleteIfExists(File('${_tasksFile.path}.bak'));
-    await _deleteIfExists(_hostStrategiesFile);
-    await _deleteIfExists(File('${_hostStrategiesFile.path}.tmp'));
-    await _deleteIfExists(File('${_hostStrategiesFile.path}.bak'));
+    _fullSaveGeneration++;
+    _pendingSnapshot = null;
+    _pendingWrite = null;
+    await _enqueueWrite(() async {
+      await init();
+      await _deleteIfExists(_tasksFile);
+      await _deleteIfExists(File('${_tasksFile.path}.tmp'));
+      await _deleteIfExists(File('${_tasksFile.path}.bak'));
+      await _deleteIfExists(File('${_tasksFile.path}.checkpoint'));
+      await _deleteIfExists(File('${_tasksFile.path}.checkpoint.tmp'));
+      await _deleteIfExists(_hostStrategiesFile);
+      await _deleteIfExists(File('${_hostStrategiesFile.path}.tmp'));
+      await _deleteIfExists(File('${_hostStrategiesFile.path}.bak'));
+    });
   }
 
   Future<void> _enqueueWrite(Future<void> Function() action) {
@@ -234,7 +309,14 @@ class TaskStorage {
   }
 
   Future<void> _writeJsonAtomic(File target, Map<String, dynamic> json) async {
-    final content = jsonEncode(json);
+    final protected = target.path != _hostStrategiesFile.path;
+    String serialize() {
+      final plain = jsonEncode(json);
+      return protected ? ProtectedStorage.encode(plain) : plain;
+    }
+
+    final content =
+        json.length >= 128 ? await Isolate.run(serialize) : serialize();
     await _writeFileAtomically(target, content);
   }
 
@@ -251,9 +333,11 @@ class TaskStorage {
     try {
       if (!await file.exists()) return null;
       final content = await file.readAsString();
-      final json = jsonDecode(content);
+      final json = jsonDecode(ProtectedStorage.decode(content));
       if (json is Map<String, dynamic>) return json;
       return null;
+    } on StateError {
+      rethrow;
     } catch (_) {
       return null;
     }
@@ -386,8 +470,11 @@ class TaskStorage {
         'createdTime': task.createdTime.toIso8601String(),
         'userAgent': task.userAgent,
         'referer': task.referer,
-        'cookies': task.cookies,
-        'headers': task.headers,
+        if (task.status != TaskStatus.completed &&
+            task.status != TaskStatus.cancelled) ...{
+          'cookies': task.cookies,
+          'headers': task.headers == null ? null : Map.of(task.headers!),
+        },
         'effectiveHttpVersionPolicy': task.effectiveHttpVersionPolicy,
         'negotiatedHttpVersion': task.negotiatedHttpVersion,
         'targetReachable': task.targetReachable,

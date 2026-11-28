@@ -45,6 +45,7 @@ class GlobalBandwidthLimiter {
   /// 如果限速，返回实际允许发送的字节数（可能小于请求量）。
   /// 如果当前没有可用令牌，会等待下一次补充。
   Future<int> acquire(int bytes) async {
+    if (bytes <= 0) return 0;
     if (_bytesPerSecond <= 0) return bytes;
 
     // 等待直到有可用令牌
@@ -52,7 +53,7 @@ class GlobalBandwidthLimiter {
       final completer = Completer<void>();
       _waiters.add(completer);
       await completer.future;
-      // 限速可能在等待期间被关闭
+      // 限速可能在等待期间被关闭或释放
       if (_bytesPerSecond <= 0) return bytes;
     }
 
@@ -83,7 +84,10 @@ class GlobalBandwidthLimiter {
   }
 
   void dispose() {
+    _bytesPerSecond = 0;
+    _availableTokens = 0;
     _refillTimer?.cancel();
+    _refillTimer = null;
     _wakeAll();
   }
 }

@@ -504,11 +504,44 @@ class DownloadEngine {
     Map<String, String> headers,
     FileInfo fileInfo, {
     int? storedResumeSize,
+    String? previousValidator,
   }) async {
     _setStartupStatus(task, null);
     final client = _clientForTask(task);
     _logger.info('NSFX-Engine',
         'File info for ${task.filename}: size=${fileInfo.size}, supportsRange=${fileInfo.supportsRange}, protocol=${fileInfo.negotiatedHttpVersion ?? 'unknown'}, connection=${fileInfo.connectionType}, validator=${fileInfo.ifRangeValidator != null ? 'present' : 'missing'}');
+
+    final hasPartialData = _taskHasPartialData(task);
+    if (hasPartialData &&
+        previousValidator != null &&
+        previousValidator.isNotEmpty &&
+        fileInfo.ifRangeValidator != null &&
+        fileInfo.ifRangeValidator != previousValidator) {
+      task.ifRangeValidator = previousValidator;
+      _recordResumeDecision(
+        task,
+        label: 'Resume Blocked',
+        reason: 'Remote resource validator changed since partial data was '
+            'downloaded; kept partial progress instead of mixing bytes.',
+        blocked: true,
+      );
+      if (task.segments.isNotEmpty) {
+        _failTaskPreservingSegments(
+          task,
+          'Remote resource changed (ETag/Last-Modified mismatch); kept '
+          'partial segments instead of overwriting progress.',
+        );
+      } else {
+        _failSingleThreadPreservingPartial(
+          task,
+          task.downloadedSize,
+          'Remote resource changed (ETag/Last-Modified mismatch); kept '
+          'partial file instead of overwriting progress.',
+        );
+      }
+      return;
+    }
+
     _applyFileInfoMetadata(task, client, fileInfo);
 
     if (fileInfo.size == 0) {
@@ -690,10 +723,7 @@ class DownloadEngine {
         task.targetReachable = false;
       }
       _syncHttpPolicyDecision(task, client);
-      if ((errorText.contains('HTTP 502') ||
-              errorText.contains('HTTP 503') ||
-              errorText.contains('HTTP 504') ||
-              errorText.contains('HTTP 407') ||
+      if ((errorText.contains('HTTP 407') ||
               errorText.contains('PROXY_ERROR_') ||
               shouldBypassProxy) &&
           client.config.proxy.enabled) {
@@ -786,6 +816,8 @@ class DownloadEngine {
     final hasPartialData = _taskHasPartialData(task);
     final storedResumeSize =
         hasPartialData && task.totalSize > 0 ? task.totalSize : null;
+    final previousValidator =
+        hasPartialData ? task.ifRangeValidator?.trim() : null;
     _normalizeTaskFilePathForCurrentPlatform(task);
     _logger.info('NSFX-Engine', 'Starting download: ${task.filename}');
     task.status = TaskStatus.downloading;
@@ -796,7 +828,9 @@ class DownloadEngine {
     task.targetReachable = null;
     task.httpPolicyDecisionReason = client.lastPolicyDecisionReason;
     _setStartupStatus(task, _startupStatusMatchingHttp);
-    task.ifRangeValidator = null;
+    if (!hasPartialData) {
+      task.ifRangeValidator = null;
+    }
     task.httpConnectionType = null;
     _clearConcurrencyDecision(task);
     onProgress(task);
@@ -875,12 +909,17 @@ class DownloadEngine {
       return;
     }
 
-    final fileInfo = await client.getFileInfo(task.url, headers);
+    final fileInfo = await client.getFileInfo(
+      task.url,
+      headers,
+      allowCached: !hasPartialData,
+    );
     await _continueDownloadWithFileInfo(
       task,
       headers,
       fileInfo,
       storedResumeSize: storedResumeSize,
+      previousValidator: previousValidator,
     );
   }
 
@@ -999,18 +1038,32 @@ class DownloadEngine {
       for (final segment in task.segments) {
         if (segment.status != SegmentStatus.completed) {
           segment.status = SegmentStatus.pending;
+          segment.lastError = null;
         }
       }
     }
 
     final useDirectWrite = !await _hasLegacyPartFiles(tempDir, task);
     final partialPath = _partialFilePath(task.filepath);
+    var preservedPartial = true;
     if (useDirectWrite) {
-      await _ensurePreallocatedPartial(partialPath, fileSize);
+      preservedPartial = await _ensurePreallocatedPartial(partialPath, fileSize);
+      if (!preservedPartial) {
+        for (final segment in task.segments) {
+          segment.downloadedBytes = 0;
+          segment.status = SegmentStatus.pending;
+          segment.lastError = null;
+          final marker =
+              _segmentProgressMarkerFile(tempDir, task, segment.index);
+          if (await marker.exists()) {
+            await _deleteFileWithRetry(marker);
+          }
+        }
+      }
       _logger.info(
         'NSFX-Engine',
         'Direct-write mode enabled for ${task.filename} '
-            '(no merge at completion)',
+            '(no merge at completion, preservedPartial=$preservedPartial)',
       );
     }
 
@@ -1428,15 +1481,16 @@ class DownloadEngine {
       final maxConcurrent = semaphore?.maxConcurrent ?? task.threadCount;
       final snapshots = downloadingSegments.map((segment) {
         final runtimeState = _segmentRuntimeState(task, segment.index);
-        final lastProgressAt = runtimeState.lastProgressAt;
+        final referenceTime =
+            runtimeState.lastProgressAt ?? runtimeState.startedAt;
         final lastSplitAt = runtimeState.lastSplitAt;
         return DynamicSplitSnapshot(
           segmentIndex: segment.index,
           remainingBytes: segment.remaining,
           speedBytesPerSecond: segment.speed,
-          idleFor: lastProgressAt == null
+          idleFor: referenceTime == null
               ? Duration.zero
-              : now.difference(lastProgressAt),
+              : now.difference(referenceTime),
           sinceLastSplit: lastSplitAt == null
               ? const Duration(days: 365)
               : now.difference(lastSplitAt),
@@ -1478,6 +1532,33 @@ class DownloadEngine {
         final slowSeg = targetSegment;
         if (slowSeg == null || slowSeg.status != SegmentStatus.downloading) {
           continue;
+        }
+
+        final initialRemaining = slowSeg.remaining;
+        if (initialRemaining < DynamicSegmentPolicy.minSplitBytes * 2) continue;
+
+        // Stop and await the running isolate BEFORE shrinking endByte or
+        // truncating a legacy part file so the old isolate cannot overwrite
+        // past the new boundary or race with the stolen range.
+        final stopSent = await _requestSegmentStop(
+          task.id,
+          slowSeg.index,
+          'split',
+        );
+        if (!stopSent) {
+          _logger.warning(
+            'NSFX-Engine',
+            'Segment ${slowSeg.index} had no active execution handle during '
+                'tail steal; split will apply on the next retry boundary',
+          );
+          continue;
+        }
+        await _waitForSegmentExecutionEnd(task.id, slowSeg.index);
+
+        if (_cancelledTasks[task.id] == true ||
+            _pausedTasks[task.id] == true ||
+            task.status != TaskStatus.downloading) {
+          break;
         }
 
         final remaining = slowSeg.remaining;
@@ -1534,21 +1615,6 @@ class DownloadEngine {
         task.segments.add(newSegment);
         _segmentRuntimeState(task, slowSeg.index).lastSplitAt = now;
         _segmentRuntimeState(task, newSegment.index).lastSplitAt = now;
-
-        final stopSent = await _requestSegmentStop(
-          task.id,
-          slowSeg.index,
-          'split',
-        );
-        if (!stopSent) {
-          _logger.warning(
-            'NSFX-Engine',
-            'Segment ${slowSeg.index} had no active execution handle during '
-                'tail steal; split will apply on the next retry boundary',
-          );
-        }
-        // Wait for the old isolate to exit before launching the stolen range.
-        await _waitForSegmentExecutionEnd(task.id, slowSeg.index);
         splitCount++;
 
         _logger.info(
@@ -1580,6 +1646,16 @@ class DownloadEngine {
 
   Future<void> _startNewSegmentDownload(Task task, Segment segment) async {
     final worker = () async {
+      if (_cancelledTasks[task.id] == true || _pausedTasks[task.id] == true) {
+        segment.status = SegmentStatus.pending;
+        return;
+      }
+      final semaphore = _taskSemaphores[task.id];
+      if (semaphore == null) {
+        segment.status = SegmentStatus.pending;
+        return;
+      }
+
       final tempDir = await _getTempDir(task);
       final useDirectWrite = !await _hasLegacyPartFiles(tempDir, task);
       final tempFile = useDirectWrite
@@ -1588,25 +1664,6 @@ class DownloadEngine {
       final headers = _buildRangeHeaders(task, _buildHeaders(task));
 
       segment.status = SegmentStatus.downloading;
-      final semaphore = _taskSemaphores[task.id];
-      if (semaphore == null) {
-        _logger.warning(
-          'NSFX-Engine',
-          'Semaphore missing for task ${task.id}, starting segment without limit',
-        );
-        await _withConnectionBudget(() {
-          return _downloadSegmentInIsolate(
-            task: task,
-            segment: segment,
-            headers: headers,
-            tempFilePath: tempFile,
-            tempDir: tempDir,
-            directWrite: useDirectWrite,
-          );
-        });
-        return;
-      }
-
       await semaphore.run(() async {
         if (_cancelledTasks[task.id] == true || _pausedTasks[task.id] == true) {
           segment.status = SegmentStatus.pending;
@@ -1648,10 +1705,11 @@ class DownloadEngine {
   }) async {
     final client = _clientForTask(task);
     final receivePort = ReceivePort();
+    final errorPort = ReceivePort();
+    final exitPort = ReceivePort();
     final readyCompleter = Completer<SendPort>();
     final resultCompleter = Completer<_IsolateResult>();
-    late final StreamSubscription<dynamic> subscription;
-    subscription = receivePort.listen((message) {
+    final subscription = receivePort.listen((message) {
       if (message is _IsolateControlReady) {
         if (!readyCompleter.isCompleted) {
           readyCompleter.complete(message.controlPort);
@@ -1662,46 +1720,85 @@ class DownloadEngine {
         resultCompleter.complete(message);
       }
     });
+    final errorSub = errorPort.listen((message) {
+      if (!resultCompleter.isCompleted) {
+        resultCompleter.complete(
+          _IsolateResult(
+            success: false,
+            downloadedBytes: alreadyDownloaded,
+            error: 'Segment isolate uncaught error: $message',
+          ),
+        );
+      }
+    });
+    final exitSub = exitPort.listen((_) {
+      if (!resultCompleter.isCompleted) {
+        resultCompleter.complete(
+          _IsolateResult(
+            success: false,
+            downloadedBytes: alreadyDownloaded,
+            error: 'Segment isolate exited unexpectedly',
+          ),
+        );
+      }
+    });
 
     _syncHttpPolicyDecision(task, client);
     final activeProxy = client.getActiveProxySettings(task.url);
-    final isolate = await Isolate.spawn(
-      _isolateSegmentDownload,
-      _IsolateParams(
-        sendPort: receivePort.sendPort,
-        progressPort: _progressPorts[task.id]?.sendPort,
-        url: task.url,
-        tempFilePath: tempFilePath,
-        startByte: segment.startByte + alreadyDownloaded,
-        endByte: segment.endByte,
-        headers: headers,
-        connectionTimeout: config.connectionTimeout,
-        readTimeout: config.readTimeout,
-        alreadyDownloaded: alreadyDownloaded,
-        taskId: task.id,
-        segmentIndex: segment.index,
-        proxyHost: activeProxy.isManual ? activeProxy.host : null,
-        proxyPort: activeProxy.isManual ? activeProxy.port : null,
-        proxyType: activeProxy.hasProxy ? activeProxy.type : null,
-        proxyRequiresAuth: activeProxy.requiresAuth,
-        proxyUsername:
-            activeProxy.supportsHttpBasicAuth ? activeProxy.username : null,
-        proxyPassword:
-            activeProxy.supportsHttpBasicAuth ? activeProxy.password : null,
-        httpVersionPolicy: client.effectiveHttpVersionPolicy,
-        allowInsecureTls: config.allowInsecureTls,
-        directWrite: directWrite,
-        progressMarkerPath: progressMarkerPath,
-        expectedTotalSize: task.totalSize,
-        speedLimitBytesPerSecond: _segmentSpeedLimit(task),
-      ),
-    );
+    Isolate isolate;
+    try {
+      isolate = await Isolate.spawn(
+        _isolateSegmentDownload,
+        _IsolateParams(
+          sendPort: receivePort.sendPort,
+          progressPort: _progressPorts[task.id]?.sendPort,
+          url: task.url,
+          tempFilePath: tempFilePath,
+          startByte: segment.startByte + alreadyDownloaded,
+          endByte: segment.endByte,
+          headers: headers,
+          connectionTimeout: config.connectionTimeout,
+          readTimeout: config.readTimeout,
+          alreadyDownloaded: alreadyDownloaded,
+          taskId: task.id,
+          segmentIndex: segment.index,
+          proxyHost: activeProxy.isManual ? activeProxy.host : null,
+          proxyPort: activeProxy.isManual ? activeProxy.port : null,
+          proxyType: activeProxy.hasProxy ? activeProxy.type : null,
+          proxyRequiresAuth: activeProxy.requiresAuth,
+          proxyUsername:
+              activeProxy.hasAuthCredentials ? activeProxy.username : null,
+          proxyPassword:
+              activeProxy.hasAuthCredentials ? activeProxy.password : null,
+          httpVersionPolicy: client.effectiveHttpVersionPolicy,
+          allowInsecureTls: config.allowInsecureTls,
+          directWrite: directWrite,
+          progressMarkerPath: progressMarkerPath,
+          expectedTotalSize: task.totalSize,
+          speedLimitBytesPerSecond: _segmentSpeedLimit(task),
+        ),
+        onError: errorPort.sendPort,
+        onExit: exitPort.sendPort,
+      );
+    } catch (_) {
+      await subscription.cancel();
+      await errorSub.cancel();
+      await exitSub.cancel();
+      receivePort.close();
+      errorPort.close();
+      exitPort.close();
+      rethrow;
+    }
 
     _taskIsolates[task.id]?.add(isolate);
     final handle = _SegmentExecutionHandle(
       isolate: isolate,
       receivePort: receivePort,
       subscription: subscription,
+      errorPort: errorPort,
+      errorSubscription: errorSub,
+      exitPort: exitPort,
+      exitSubscription: exitSub,
       controlPortFuture: readyCompleter.future,
       resultCompleter: resultCompleter,
     );
@@ -1770,12 +1867,14 @@ class DownloadEngine {
           }
           segment.downloadedBytes = expectedSize;
           segment.status = SegmentStatus.completed;
+          segment.lastError = null;
           await _writeProgressMarker(progressMarker, expectedSize);
           _logger.debug('NSFX-Engine',
               'Segment ${segment.index} already complete from temp file');
           return true;
         }
 
+        _segmentRuntimeState(task, segment.index).startedAt = DateTime.now();
         final handle = await _spawnSegmentExecution(
           task: task,
           segment: segment,
@@ -1790,28 +1889,37 @@ class DownloadEngine {
         await _releaseSegmentExecution(task.id, segment.index, handle);
         _taskIsolates[task.id]?.remove(handle.isolate);
 
+        // Re-read expected size after awaiting: dynamic tail-steal may have
+        // shortened segment.endByte while the isolate was running.
+        final currentExpectedSize = max(0, segment.endByte - segment.startByte);
+
         if (result.downloadedBytes > 0) {
-          segment.downloadedBytes = min(result.downloadedBytes, expectedSize);
+          segment.downloadedBytes =
+              min(result.downloadedBytes, currentExpectedSize);
         } else if (!directWrite) {
           final tempFile = File(tempFilePath);
           if (await tempFile.exists()) {
             segment.downloadedBytes =
-                min(await tempFile.length(), expectedSize);
+                min(await tempFile.length(), currentExpectedSize);
           }
         }
         await _writeProgressMarker(progressMarker, segment.downloadedBytes);
 
         if (result.interrupted) {
           if (result.reason == 'split' || result.reason == 'split_timeout') {
-            if (!directWrite && segment.downloadedBytes > expectedSize) {
-              await _truncateSegmentFileToSize(tempFilePath, expectedSize);
-              segment.downloadedBytes = expectedSize;
-            } else if (segment.downloadedBytes > expectedSize) {
-              segment.downloadedBytes = expectedSize;
+            if (!directWrite && segment.downloadedBytes > currentExpectedSize) {
+              await _truncateSegmentFileToSize(
+                tempFilePath,
+                currentExpectedSize,
+              );
+              segment.downloadedBytes = currentExpectedSize;
+            } else if (segment.downloadedBytes > currentExpectedSize) {
+              segment.downloadedBytes = currentExpectedSize;
             }
             await _writeProgressMarker(progressMarker, segment.downloadedBytes);
-            if (segment.downloadedBytes >= expectedSize) {
+            if (segment.downloadedBytes >= currentExpectedSize) {
               segment.status = SegmentStatus.completed;
+              segment.lastError = null;
               segment.speed = 0;
               return true;
             }
@@ -1829,29 +1937,33 @@ class DownloadEngine {
         }
 
         if (result.success) {
-          if (result.downloadedBytes >= expectedSize) {
-            if (!directWrite && result.downloadedBytes > expectedSize) {
-              await _truncateSegmentFileToSize(tempFilePath, expectedSize);
+          if (result.downloadedBytes >= currentExpectedSize) {
+            if (!directWrite && result.downloadedBytes > currentExpectedSize) {
+              await _truncateSegmentFileToSize(
+                tempFilePath,
+                currentExpectedSize,
+              );
               _logger.info(
                 'NSFX-Engine',
                 'Segment ${segment.index} completed after tail steal; '
-                    'truncated overlap ${result.downloadedBytes - expectedSize} '
+                    'truncated overlap ${result.downloadedBytes - currentExpectedSize} '
                     'bytes',
               );
             }
-            segment.downloadedBytes = expectedSize;
+            segment.downloadedBytes = currentExpectedSize;
             segment.status = SegmentStatus.completed;
+            segment.lastError = null;
             segment.speed = 0;
-            await _writeProgressMarker(progressMarker, expectedSize);
+            await _writeProgressMarker(progressMarker, currentExpectedSize);
             _logger.debug('NSFX-Engine',
-                'Segment ${segment.index} completed: $expectedSize bytes');
+                'Segment ${segment.index} completed: $currentExpectedSize bytes');
             return true;
           } else {
             _logger.warning('NSFX-Engine',
-                'Segment ${segment.index} size mismatch after download: ${result.downloadedBytes}/$expectedSize');
+                'Segment ${segment.index} size mismatch after download: ${result.downloadedBytes}/$currentExpectedSize');
             segment.status = SegmentStatus.failed;
             segment.lastError =
-                'Size mismatch: ${result.downloadedBytes}/$expectedSize';
+                'Size mismatch: ${result.downloadedBytes}/$currentExpectedSize';
             segment.speed = 0;
             return false;
           }
@@ -1941,10 +2053,11 @@ class DownloadEngine {
     return false;
   }
 
-  static bool _usesRhttpTransport(String policy) {
+  static bool _usesRhttpTransport(String policy, {String? proxyType}) {
     final normalized = NsfxHttpVersionPolicy.normalize(policy);
     return normalized == NsfxHttpVersionPolicy.http2Only ||
-        normalized == NsfxHttpVersionPolicy.http3Only;
+        normalized == NsfxHttpVersionPolicy.http3Only ||
+        proxyType?.trim().toLowerCase() == 'socks5';
   }
 
   static Future<void> _ensureRhttpInitialized() {
@@ -1963,8 +2076,9 @@ class DownloadEngine {
 
   static Map<String, String> _sanitizeHeadersForPolicy(
     Map<String, String> headers,
-    String httpVersionPolicy,
-  ) {
+    String httpVersionPolicy, {
+    String? proxyType,
+  }) {
     const hopByHopHeaders = {
       'connection',
       'keep-alive',
@@ -1972,7 +2086,7 @@ class DownloadEngine {
       'transfer-encoding',
       'upgrade',
     };
-    if (!_usesRhttpTransport(httpVersionPolicy)) {
+    if (!_usesRhttpTransport(httpVersionPolicy, proxyType: proxyType)) {
       return headers;
     }
 
@@ -2090,7 +2204,10 @@ class DownloadEngine {
 
   static Future<HttpClient> _createIsolateHttpClient(
       _IsolateParams params) async {
-    if (_usesRhttpTransport(params.httpVersionPolicy)) {
+    if (_usesRhttpTransport(
+      params.httpVersionPolicy,
+      proxyType: params.proxyType,
+    )) {
       await _ensureRhttpInitialized();
 
       final normalized =
@@ -2175,8 +2292,11 @@ class DownloadEngine {
       final uri = Uri.parse(params.url);
       final request = await client.getUrl(uri);
 
-      final requestHeaders =
-          _sanitizeHeadersForPolicy(params.headers, params.httpVersionPolicy);
+      final requestHeaders = _sanitizeHeadersForPolicy(
+        params.headers,
+        params.httpVersionPolicy,
+        proxyType: params.proxyType,
+      );
       requestHeaders.forEach((key, value) {
         request.headers.set(key, value);
       });
@@ -2220,10 +2340,9 @@ class DownloadEngine {
       if (response.statusCode != 206) {
         await response.drain();
         client.close();
-        final isProxyErr = (response.statusCode == 502 ||
-            response.statusCode == 503 ||
-            response.statusCode == 504 ||
-            response.statusCode == 407);
+        final hasProxy =
+            params.proxyType != null && params.proxyType!.trim().isNotEmpty;
+        final isProxyErr = hasProxy && response.statusCode == 407;
         params.sendPort.send(_IsolateResult(
           success: false,
           error: isProxyErr
@@ -2530,8 +2649,9 @@ class DownloadEngine {
 
   bool _shouldAbortParallelResume(Task task) {
     for (final segment in task.segments) {
-      if (segment.lastError == _rangeNotSupportedError ||
-          segment.lastError == _rangeNotSatisfiableError) {
+      if (segment.status == SegmentStatus.failed &&
+          (segment.lastError == _rangeNotSupportedError ||
+              segment.lastError == _rangeNotSatisfiableError)) {
         return true;
       }
     }
@@ -2730,7 +2850,11 @@ class DownloadEngine {
       'Promoting immediate GET to ranged parallel transfer for '
           '${task.filename}: ${task.totalSize} bytes',
     );
-    await _isolateMultiThreadDownload(task, headers, task.totalSize);
+    await _isolateMultiThreadDownload(
+      task,
+      _buildRangeHeaders(task, headers),
+      task.totalSize,
+    );
     return true;
   }
 
@@ -2772,7 +2896,9 @@ class DownloadEngine {
         final totalFromRange = _parseTotalFromContentRange(
             response.headers.value('content-range'));
         await response.drain();
-        if (totalFromRange != null && existingLength >= totalFromRange) {
+        if (totalFromRange != null &&
+            totalFromRange > 0 &&
+            existingLength == totalFromRange) {
           task.totalSize = totalFromRange;
           _markTaskCompleted(
             task,
@@ -2824,6 +2950,24 @@ class DownloadEngine {
           );
           return;
         }
+        final expectedValidator = task.ifRangeValidator?.trim();
+        final currentValidator = NsfxHttpClient.selectIfRangeValidator(
+          etag: response.headers.value(HttpHeaders.etagHeader),
+          lastModified: response.headers.value(HttpHeaders.lastModifiedHeader),
+        );
+        if (expectedValidator != null &&
+            expectedValidator.isNotEmpty &&
+            currentValidator != null &&
+            currentValidator != expectedValidator) {
+          await response.drain();
+          _failSingleThreadPreservingPartial(
+            task,
+            existingLength,
+            'Remote resource changed (ETag/Last-Modified mismatch); kept '
+            'partial file instead of overwriting progress.',
+          );
+          return;
+        }
       }
     } else {
       if (existingLength > 0 && supportsRange == false) {
@@ -2868,6 +3012,19 @@ class DownloadEngine {
     }
     task.targetReachable = true;
     _syncHttpPolicyDecision(task, client);
+    if (!requestedRange) {
+      final responseEtag = response.headers.value(HttpHeaders.etagHeader);
+      final responseValidator = NsfxHttpClient.selectIfRangeValidator(
+        etag: responseEtag,
+        lastModified: response.headers.value(HttpHeaders.lastModifiedHeader),
+      );
+      if (responseValidator != null && responseValidator.isNotEmpty) {
+        task.ifRangeValidator = responseValidator;
+        if (NsfxHttpClient.extractStrongEtag(responseEtag) != null) {
+          task.resumeSafetyLevel = NsfxResumeSafetyLevel.strictValidator;
+        }
+      }
+    }
 
     if (requestedRange) {
       final totalFromRange =
@@ -3010,7 +3167,16 @@ class DownloadEngine {
   }
 
   int? _parseTotalFromContentRange(String? contentRange) {
-    return _parseContentRange(contentRange)?.total;
+    final parsed = _parseContentRange(contentRange);
+    if (parsed != null) return parsed.total;
+    final value = contentRange?.trim();
+    if (value == null || value.isEmpty) return null;
+    final unsatisfiedMatch = RegExp(
+      r'^bytes\s+\*/(\d+)$',
+      caseSensitive: false,
+    ).firstMatch(value);
+    if (unsatisfiedMatch == null) return null;
+    return int.tryParse(unsatisfiedMatch.group(1) ?? '');
   }
 
   Future<bool> _verifyAllSegmentsBeforeMerge(
@@ -3251,10 +3417,8 @@ class DownloadEngine {
           );
         }
 
-        await for (final chunk in partFile.openRead()) {
-          sink.add(chunk);
-          totalMergedBytes += chunk.length;
-        }
+        await sink.addStream(partFile.openRead());
+        totalMergedBytes += actualPartSize;
       }
 
       await sink.flush();
@@ -3286,6 +3450,13 @@ class DownloadEngine {
           'Atomic rename failed, falling back to copy: $e',
         );
         await mergingFile.copy(outputFile.path);
+        final copiedSize = await outputFile.length();
+        if (copiedSize != task.totalSize) {
+          await _deleteFileWithRetry(outputFile);
+          throw Exception(
+            'Copied merge file corrupted: size $copiedSize != ${task.totalSize}',
+          );
+        }
         await _deleteFileWithRetry(mergingFile);
       }
 
@@ -3372,7 +3543,7 @@ class DownloadEngine {
     return false;
   }
 
-  Future<void> _ensurePreallocatedPartial(
+  Future<bool> _ensurePreallocatedPartial(
       String partialPath, int fileSize) async {
     final file = File(partialPath);
     await file.parent.create(recursive: true);
@@ -3382,20 +3553,18 @@ class DownloadEngine {
     // on resume would silently replace already downloaded ranges with zeroes
     // while the progress markers still tell us to skip those bytes.
     if (await file.exists() && await file.length() == fileSize) {
-      return;
+      return true;
     }
 
-    final raf = await file.open(
-      mode: await file.exists() ? FileMode.writeOnlyAppend : FileMode.write,
-    );
+    final raf = await file.open(mode: FileMode.write);
     try {
-      final current = await raf.length();
-      if (current != fileSize) {
+      if (fileSize > 0) {
         await raf.truncate(fileSize);
       }
     } finally {
       await raf.close();
     }
+    return false;
   }
 
   /// Promotes a crash-interrupted direct-write file only when every segment
@@ -3475,6 +3644,13 @@ class DownloadEngine {
         'Direct-write rename failed, falling back to copy: $e',
       );
       await partial.copy(outputFile.path);
+      final copiedSize = await outputFile.length();
+      if (copiedSize != fileSize) {
+        await _deleteFileWithRetry(outputFile);
+        throw Exception(
+          'Copied direct-write file corrupted: size $copiedSize != $fileSize',
+        );
+      }
       await _deleteFileWithRetry(partial);
     }
 
@@ -3622,8 +3798,10 @@ class DownloadEngine {
       return;
     }
 
-    final partial = File(_partialFilePath(task.filepath));
-    final file = await partial.exists() ? partial : File(task.filepath);
+    // Only inspect the sequential single-thread file here. A preallocated
+    // `.nsfx_partial` has full totalSize even at 0% progress and must never be
+    // treated as downloaded bytes.
+    final file = File(task.filepath);
     if (await file.exists()) {
       final length = await file.length();
       task.downloadedSize = length;
@@ -4062,6 +4240,7 @@ class _ProgressMessage {
 }
 
 class _SegmentRuntimeState {
+  DateTime? startedAt;
   DateTime? lastProgressAt;
   DateTime? lastSplitAt;
 }
@@ -4078,6 +4257,10 @@ class _SegmentExecutionHandle {
   final Isolate isolate;
   final ReceivePort receivePort;
   final StreamSubscription<dynamic> subscription;
+  final ReceivePort errorPort;
+  final StreamSubscription<dynamic> errorSubscription;
+  final ReceivePort exitPort;
+  final StreamSubscription<dynamic> exitSubscription;
   final Future<SendPort> controlPortFuture;
   final Completer<_IsolateResult> resultCompleter;
 
@@ -4085,6 +4268,10 @@ class _SegmentExecutionHandle {
     required this.isolate,
     required this.receivePort,
     required this.subscription,
+    required this.errorPort,
+    required this.errorSubscription,
+    required this.exitPort,
+    required this.exitSubscription,
     required this.controlPortFuture,
     required this.resultCompleter,
   });
@@ -4115,7 +4302,11 @@ class _SegmentExecutionHandle {
 
   Future<void> dispose() async {
     await subscription.cancel();
+    await errorSubscription.cancel();
+    await exitSubscription.cancel();
     receivePort.close();
+    errorPort.close();
+    exitPort.close();
   }
 }
 
@@ -4147,7 +4338,10 @@ class _Semaphore {
   }
 
   void updateLimit(int nextLimit) {
-    maxConcurrent = nextLimit.clamp(1, 64);
+    maxConcurrent = nextLimit.clamp(
+      NsfxConnectionBudget.minGlobalMaxConnections,
+      NsfxConnectionBudget.maxGlobalMaxConnections,
+    );
     while (_current < maxConcurrent && _queue.isNotEmpty) {
       _current++;
       _queue.removeAt(0).complete();

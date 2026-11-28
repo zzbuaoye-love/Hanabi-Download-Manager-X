@@ -5,12 +5,14 @@ import 'dart:io';
 import 'package:path/path.dart' as path;
 
 import '../kernel_interface.dart';
+import '../protected_storage.dart';
 
 class NeoNsfTaskStorage {
   NeoNsfTaskStorage({String? homePath}) : _homePath = homePath;
 
   final String? _homePath;
   Future<void> _writeQueue = Future<void>.value();
+  int _generation = 0;
   Future<void>? _initialization;
   late final Directory directory;
   late final File _tasksFile;
@@ -41,6 +43,8 @@ class NeoNsfTaskStorage {
       await directory.create(recursive: true);
     }
     _tasksFile = File(path.join(directory.path, 'tasks.json'));
+    await ProtectedStorage.migrate(_tasksFile);
+    await ProtectedStorage.migrate(File('${_tasksFile.path}.tmp'));
   }
 
   Future<Map<String, DownloadTask>> loadTasks() async {
@@ -60,7 +64,8 @@ class NeoNsfTaskStorage {
 
   Future<Map<String, DownloadTask>?> _readTasks(File source) async {
     try {
-      final decoded = jsonDecode(await source.readAsString());
+      final decoded =
+          jsonDecode(ProtectedStorage.decode(await source.readAsString()));
       if (decoded is! Map) return null;
       final tasks = <String, DownloadTask>{};
       _requestHeaders.clear();
@@ -112,16 +117,22 @@ class NeoNsfTaskStorage {
       for (final entry in tasks.entries)
         entry.key: <String, dynamic>{
           ...entry.value.toJson(),
-          if (requestHeaders[entry.key]?.isNotEmpty ?? false)
+          if (entry.value.status != DownloadStatus.completed &&
+              (requestHeaders[entry.key]?.isNotEmpty ?? false))
             '_requestHeaders': requestHeaders[entry.key],
           if (resumeValidators[entry.key]?.isNotEmpty ?? false)
             '_resumeValidators': resumeValidators[entry.key],
         },
     };
+    final generation = _generation;
     final operation = _writeQueue.then((_) async {
+      if (generation != _generation) return;
       await init();
+      if (generation != _generation) return;
       final temporary = File('${_tasksFile.path}.tmp');
-      await temporary.writeAsString(jsonEncode(snapshot), flush: true);
+      await temporary.writeAsString(
+          ProtectedStorage.encode(jsonEncode(snapshot)),
+          flush: true);
       // File.rename maps to MoveFileEx with MOVEFILE_REPLACE_EXISTING on Windows and
       // to rename(2) elsewhere, so it replaces atomically. Deleting the target first
       // (as this used to) opened a window where a crash lost every task.
@@ -131,16 +142,21 @@ class NeoNsfTaskStorage {
     return operation;
   }
 
-  Future<void> clear() async {
-    await init();
-    if (await _tasksFile.exists()) {
-      await _tasksFile.delete();
-    }
-    final temporary = File('${_tasksFile.path}.tmp');
-    if (await temporary.exists()) {
-      await temporary.delete();
-    }
+  Future<void> clear() {
+    _generation++;
     _requestHeaders.clear();
     _resumeValidators.clear();
+    final operation = _writeQueue.then((_) async {
+      await init();
+      if (await _tasksFile.exists()) {
+        await _tasksFile.delete();
+      }
+      final temporary = File('${_tasksFile.path}.tmp');
+      if (await temporary.exists()) {
+        await temporary.delete();
+      }
+    });
+    _writeQueue = operation.catchError((_) {});
+    return operation;
   }
 }

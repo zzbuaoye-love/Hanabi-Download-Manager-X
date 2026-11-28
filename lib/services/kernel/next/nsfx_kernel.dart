@@ -40,6 +40,7 @@ class NsfxKernel implements KernelInterface {
 
   Timer? _statsTimer;
   Timer? _saveTimer;
+  bool _checkpointDirty = false;
 
   // 节流控制，避免 Windows 消息队列溢出
   DateTime _lastProgressEmit = DateTime.fromMillisecondsSinceEpoch(0);
@@ -106,10 +107,11 @@ class NsfxKernel implements KernelInterface {
       // 启动统计定时器
       // 启动自动保存
       _saveTimer = Timer.periodic(const Duration(seconds: 15), (_) {
-        if (!_hasActiveWork()) {
+        if (!_checkpointDirty || !_hasActiveWork()) {
           return;
         }
-        _saveTasksInBackground('periodic checkpoint');
+        _checkpointDirty = false;
+        _saveTasksInBackground('periodic checkpoint', progressOnly: true);
       });
 
       // 启动 HTTP 服务器（用于浏览器扩展通信）
@@ -363,10 +365,11 @@ class NsfxKernel implements KernelInterface {
       }
 
       final hasExpectedSize =
-          task.totalSize > 0 && fileLength >= task.totalSize;
-      final hasPersistedCompleteProgress = task.progress >= 100 &&
+          task.totalSize > 0 && fileLength == task.totalSize;
+      final hasPersistedCompleteProgress = task.totalSize <= 0 &&
+          task.progress >= 100 &&
           task.downloadedSize > 0 &&
-          fileLength >= task.downloadedSize;
+          fileLength == task.downloadedSize;
       final isCompleteFile = fileExists &&
           fileLength > 0 &&
           (hasExpectedSize || hasPersistedCompleteProgress);
@@ -459,21 +462,42 @@ class NsfxKernel implements KernelInterface {
     return changed;
   }
 
+  String _sanitizeFileName(String raw, {String fallback = 'download.bin'}) {
+    final normalized = raw.replaceAll('\\', '/');
+    var base = p.basename(normalized).trim();
+    base = base
+        .replaceAll(RegExp(r'[\x00-\x1F\x7F]'), '')
+        .replaceAll(RegExp(r'[<>:"/\\|?*]'), '_')
+        .replaceAll(RegExp(r'[\s.]+$'), '')
+        .trim();
+    if (base.isEmpty || base == '.' || base == '..') {
+      return fallback;
+    }
+    return base;
+  }
+
   Future<String> _resolveFileNameConflict(
     String filename,
     String targetDir,
   ) async {
-    final cleaned = filename.trim();
-    if (cleaned.isEmpty) return filename;
+    final cleaned = _sanitizeFileName(filename);
+    final normalizedDir = p.normalize(p.absolute(targetDir));
+    final originalPath = p.normalize(p.join(normalizedDir, cleaned));
+    if (!p.isWithin(normalizedDir, originalPath)) {
+      throw ArgumentError.value(filename, 'filename', 'Invalid file name');
+    }
 
-    final originalPath = p.join(targetDir, cleaned);
     final strategy = _config.conflictStrategy;
     final taskConflict = _hasTaskConflict(originalPath);
-    final fileExists = await File(originalPath).exists();
+    final fileExists = await File(originalPath).exists() ||
+        await File('$originalPath.nsfx_partial').exists() ||
+        await File('$originalPath.nsfx_merging').exists();
     if (!taskConflict && !fileExists) return cleaned;
 
     if (strategy == 'overwrite' && !taskConflict && fileExists) {
       await _deleteIfExists(originalPath);
+      await _deleteIfExists('$originalPath.nsfx_partial');
+      await _deleteIfExists('$originalPath.nsfx_merging');
       return cleaned;
     }
 
@@ -512,7 +536,9 @@ class NsfxKernel implements KernelInterface {
 
   Future<bool> _pathConflictExists(String filepath) async {
     if (_hasTaskConflict(filepath)) return true;
-    return await File(filepath).exists();
+    return await File(filepath).exists() ||
+        await File('$filepath.nsfx_partial').exists() ||
+        await File('$filepath.nsfx_merging').exists();
   }
 
   Future<void> _deleteIfExists(String filepath) async {
@@ -532,14 +558,23 @@ class NsfxKernel implements KernelInterface {
   @override
   Future<bool> pauseDownload(String taskId) async {
     final task = _tasks[taskId];
-    if (task == null || task.status != TaskStatus.downloading) return false;
+    if (task == null ||
+        (task.status != TaskStatus.downloading &&
+            task.status != TaskStatus.pending)) {
+      return false;
+    }
 
+    final wasDownloading = task.status == TaskStatus.downloading;
     task.status = TaskStatus.paused;
-    await _engine.pauseDownload(taskId);
-    try {
-      await _engine.calibrateTaskProgressFromDisk(task);
-    } catch (e) {
-      _logger.debug('NSFX', 'Failed to calibrate paused task $taskId: $e');
+    task.speed = 0;
+    task.eta = 0;
+    if (wasDownloading) {
+      await _engine.pauseDownload(taskId);
+      try {
+        await _engine.calibrateTaskProgressFromDisk(task);
+      } catch (e) {
+        _logger.debug('NSFX', 'Failed to calibrate paused task $taskId: $e');
+      }
     }
     if (!_progressController.isClosed) {
       _progressController.add(_toDownloadTask(task));
@@ -559,6 +594,14 @@ class NsfxKernel implements KernelInterface {
       return false;
     }
 
+    task.errorMessage = null;
+    for (final segment in task.segments) {
+      if (segment.status != SegmentStatus.completed) {
+        segment.lastError = null;
+        segment.retryCount = 0;
+        segment.status = SegmentStatus.pending;
+      }
+    }
     task.status = TaskStatus.pending;
     _checkQueue();
     return true;
@@ -602,12 +645,13 @@ class NsfxKernel implements KernelInterface {
     final task = _tasks[taskId];
     if (task == null) return false;
     if (task.status != TaskStatus.completed) return false;
-    final trimmed = newFileName.trim();
-    if (trimmed.isEmpty) return false;
+    final sanitized = _sanitizeFileName(newFileName, fallback: '');
+    if (sanitized.isEmpty) return false;
 
     final currentPath = task.filepath;
     final dir = p.dirname(currentPath);
-    final newPath = p.join(dir, trimmed);
+    final newPath = p.normalize(p.join(dir, sanitized));
+    if (!p.isWithin(p.normalize(dir), newPath)) return false;
     return _updateTaskFilePath(task, newPath);
   }
 
@@ -619,7 +663,8 @@ class NsfxKernel implements KernelInterface {
     final trimmed = targetDir.trim();
     if (trimmed.isEmpty) return false;
 
-    final fileName = p.basename(task.filepath);
+    final fileName = _sanitizeFileName(p.basename(task.filepath), fallback: '');
+    if (fileName.isEmpty) return false;
     final newPath = p.join(trimmed, fileName);
     return _updateTaskFilePath(task, newPath);
   }
@@ -633,10 +678,12 @@ class NsfxKernel implements KernelInterface {
       if (segment.status == SegmentStatus.failed) {
         segment.status = SegmentStatus.pending;
         segment.retryCount = 0;
+        segment.lastError = null;
       }
     }
 
     if (task.status == TaskStatus.failed) {
+      task.errorMessage = null;
       task.status = TaskStatus.pending;
       _checkQueue();
     }
@@ -649,15 +696,21 @@ class NsfxKernel implements KernelInterface {
     final task = _tasks[taskId];
     if (task == null) return false;
 
-    final segment = task.segments.firstWhere(
-      (s) => s.index == segmentIndex,
-      orElse: () => throw Exception('Segment not found'),
-    );
+    Segment? segment;
+    for (final candidate in task.segments) {
+      if (candidate.index == segmentIndex) {
+        segment = candidate;
+        break;
+      }
+    }
+    if (segment == null) return false;
 
     segment.status = SegmentStatus.pending;
     segment.retryCount = 0;
+    segment.lastError = null;
 
     if (task.status == TaskStatus.failed) {
+      task.errorMessage = null;
       task.status = TaskStatus.pending;
       _checkQueue();
     }
@@ -765,7 +818,21 @@ class NsfxKernel implements KernelInterface {
 
   @override
   Future<bool> clearAllData() async {
+    final activeIds = _tasks.values
+        .where((task) =>
+            task.status == TaskStatus.downloading ||
+            task.status == TaskStatus.pending ||
+            task.status == TaskStatus.merging)
+        .map((task) => task.id)
+        .toList(growable: false);
+    for (final id in activeIds) {
+      try {
+        await _engine.cancelDownload(id);
+      } catch (_) {}
+    }
     _tasks.clear();
+    _lastEmittedStatus.clear();
+    _lastEmittedTotalSize.clear();
     NsfxHttpClient.clearAdaptivePolicyHints();
     await _storage.clearAll();
     return true;
@@ -791,6 +858,18 @@ class NsfxKernel implements KernelInterface {
     if (!await currentFile.exists()) {
       _logger.warning(
           'NSFX', 'File not found for task ${task.id}: $currentPath');
+      return false;
+    }
+
+    final samePathIgnoreCase = Platform.isWindows &&
+        p.normalize(currentPath).toLowerCase() ==
+            p.normalize(newPath).toLowerCase();
+    if (!samePathIgnoreCase &&
+        (_hasTaskConflict(newPath) || await File(newPath).exists())) {
+      _logger.warning(
+        'NSFX',
+        'Destination already exists for task ${task.id}: $newPath',
+      );
       return false;
     }
 
@@ -820,7 +899,19 @@ class NsfxKernel implements KernelInterface {
       return true;
     } catch (_) {
       try {
-        await source.copy(toPath);
+        final expectedLength = await source.length();
+        final copied = await source.copy(toPath);
+        final copiedLength = await copied.length();
+        if (copiedLength != expectedLength) {
+          try {
+            await copied.delete();
+          } catch (_) {}
+          _logger.warning(
+            'NSFX',
+            'File copy size mismatch: $copiedLength != $expectedLength',
+          );
+          return false;
+        }
         await source.delete();
         return true;
       } catch (e) {
@@ -838,29 +929,28 @@ class NsfxKernel implements KernelInterface {
     String? username,
     String? password,
   }) async {
+    final testConfig = NsfxConfig(
+      proxy: NsfxProxyConfig(
+        enabled: true,
+        type: type,
+        host: host,
+        port: port,
+        username: username,
+        password: password,
+        requiresAuth: (username?.trim().isNotEmpty ?? false) &&
+            (password?.isNotEmpty ?? false),
+      ),
+    );
+    final testClient = NsfxHttpClient(testConfig);
     try {
-      final testConfig = NsfxConfig(
-        proxy: NsfxProxyConfig(
-          enabled: true,
-          type: type,
-          host: host,
-          port: port,
-          username: username,
-          password: password,
-          requiresAuth: username != null && password != null,
-        ),
-      );
-
-      final testClient = NsfxHttpClient(testConfig);
-      await testClient.getFileInfo(
+      return await testClient.probeProxyConnectivity(
         'https://www.google.com',
-        {'User-Agent': 'NSFX/2.0'},
+        const {'User-Agent': 'NSFX/2.0'},
       );
-      testClient.close();
-
-      return true;
     } catch (_) {
       return false;
+    } finally {
+      testClient.close();
     }
   }
 
@@ -938,6 +1028,7 @@ class NsfxKernel implements KernelInterface {
 
   void _onTaskProgress(Task task) {
     if (!_isRunning || _progressController.isClosed) return;
+    _checkpointDirty = true;
 
     final now = DateTime.now();
 
@@ -979,6 +1070,8 @@ class NsfxKernel implements KernelInterface {
   void _onTaskComplete(Task task) {
     if (!_isRunning) return;
     _logger.info('NSFX', 'Download completed: ${task.filename}');
+    task.cookies = null;
+    task.headers = null;
     final completedTask = _toDownloadTask(task);
     _lastEmittedStatus[task.id] = task.status;
     _lastEmittedTotalSize[task.id] = task.totalSize;
@@ -1005,8 +1098,12 @@ class NsfxKernel implements KernelInterface {
     _checkQueue();
   }
 
-  void _saveTasksInBackground(String reason) {
-    unawaited(_storage.saveTasks(_tasks).catchError((error) {
+  void _saveTasksInBackground(String reason, {bool progressOnly = false}) {
+    final save = progressOnly
+        ? _storage.checkpointActiveTasks(_tasks)
+        : _storage.saveTasks(_tasks);
+    unawaited(save.catchError((error) {
+      _checkpointDirty = true;
       _logger.warning('NSFX', 'Failed to save tasks after $reason: $error');
     }));
     unawaited(

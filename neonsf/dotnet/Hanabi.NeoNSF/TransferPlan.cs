@@ -1,3 +1,4 @@
+using System.Net.Http.Headers;
 using System.Text.Json;
 
 namespace Hanabi.NeoNSF;
@@ -8,6 +9,7 @@ namespace Hanabi.NeoNSF;
 internal sealed class Chunk
 {
     public const long Unbounded = long.MaxValue;
+    public const long Empty = -2;
 
     public Chunk(long start, long end, long downloaded)
     {
@@ -18,7 +20,7 @@ internal sealed class Chunk
 
     public long Start { get; }
 
-    /// <summary>Inclusive. <see cref="Unbounded"/> when the length is unknown.</summary>
+    /// <summary>Inclusive. <see cref="Unbounded"/> when the length is unknown, or <see cref="Empty"/> for a completed zero-byte entity.</summary>
     public long End { get; set; }
 
     /// <summary>Bytes durably handed to the OS. Never counts buffered-but-unwritten data.</summary>
@@ -33,7 +35,7 @@ internal sealed class Chunk
 
     public bool Claimed { get; set; }
 
-    public long Length => End == Unbounded ? Unbounded : End - Start + 1;
+    public long Length => End == Unbounded ? Unbounded : (End < Start ? 0 : End - Start + 1);
 
     public bool IsComplete => End != Unbounded && Downloaded >= Length;
 
@@ -356,7 +358,7 @@ internal sealed class TransferPlan
         {
             if (chunk.End == Chunk.Unbounded)
             {
-                chunk.End = finalLength > 0 ? finalLength - 1 : 0;
+                chunk.End = finalLength > 0 ? finalLength - 1 : Chunk.Empty;
             }
             TotalBytes = finalLength;
         }
@@ -470,16 +472,39 @@ internal sealed class TransferPlan
                 : null;
             var chunked = !root.TryGetProperty("chunked", out var chunkedNode) || chunkedNode.GetBoolean();
 
+            if (totalBytes < 0)
+            {
+                return null;
+            }
+
             var plan = new TransferPlan(url, effectiveUrl, totalBytes, entityTag, lastModified, chunked);
 
             if (root.TryGetProperty("chunks", out var chunkNodes))
             {
                 foreach (var node in chunkNodes.EnumerateArray())
                 {
-                    var end = node.GetProperty("e").GetInt64();
+                    var rawEnd = node.GetProperty("e").GetInt64();
+                    long end;
+                    if (rawEnd == -1)
+                    {
+                        end = Chunk.Unbounded;
+                    }
+                    else if (rawEnd == Chunk.Empty)
+                    {
+                        end = Chunk.Empty;
+                    }
+                    else if (rawEnd < 0)
+                    {
+                        return null;
+                    }
+                    else
+                    {
+                        end = rawEnd;
+                    }
+
                     plan._chunks.Add(new Chunk(
                         node.GetProperty("s").GetInt64(),
-                        end < 0 ? Chunk.Unbounded : end,
+                        end,
                         node.GetProperty("d").GetInt64()));
                 }
             }
@@ -495,7 +520,7 @@ internal sealed class TransferPlan
                 }
             }
 
-            if (plan._chunks.Count == 0)
+            if (!plan.ValidateChunksLocked())
             {
                 return null;
             }
@@ -521,6 +546,68 @@ internal sealed class TransferPlan
         }
     }
 
+    private bool ValidateChunksLocked()
+    {
+        if (_chunks.Count == 0)
+        {
+            return false;
+        }
+
+        if (!Chunked)
+        {
+            if (_chunks.Count != 1)
+            {
+                return false;
+            }
+            var single = _chunks[0];
+            if (single.Start != 0 || single.Downloaded < 0)
+            {
+                return false;
+            }
+            if (single.End == Chunk.Unbounded)
+            {
+                return TotalBytes == 0 || single.Downloaded <= TotalBytes;
+            }
+            if (single.End == Chunk.Empty)
+            {
+                return TotalBytes == 0 && single.Downloaded == 0;
+            }
+            return single.End >= 0 &&
+                   (TotalBytes <= 0 || single.End == TotalBytes - 1) &&
+                   single.Downloaded <= single.Length;
+        }
+
+        if (TotalBytes <= 0)
+        {
+            return false;
+        }
+
+        var ordered = new List<Chunk>(_chunks);
+        ordered.Sort(static (a, b) => a.Start.CompareTo(b.Start));
+        var expectedStart = 0L;
+        foreach (var chunk in ordered)
+        {
+            if (chunk.Start != expectedStart ||
+                chunk.End == Chunk.Unbounded ||
+                chunk.End == Chunk.Empty ||
+                chunk.End < chunk.Start ||
+                chunk.End >= TotalBytes ||
+                chunk.Downloaded < 0 ||
+                chunk.Downloaded > chunk.Length)
+            {
+                return false;
+            }
+            expectedStart = chunk.End + 1;
+        }
+
+        return expectedStart == TotalBytes;
+    }
+
+    public static bool IsStrongEntityTag(string? value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        EntityTagHeaderValue.TryParse(value, out var parsed) &&
+        !parsed.IsWeak;
+
     /// <summary>
     /// Guards against a checkpoint describing a different resource than the one the
     /// server is serving now.
@@ -531,16 +618,20 @@ internal sealed class TransferPlan
         {
             return false;
         }
-        if (!string.IsNullOrWhiteSpace(EntityTag) || !string.IsNullOrWhiteSpace(entityTag))
+        var storedStrongEtag = IsStrongEntityTag(EntityTag);
+        var currentStrongEtag = IsStrongEntityTag(entityTag);
+        if (storedStrongEtag || currentStrongEtag)
         {
-            return string.Equals(EntityTag, entityTag, StringComparison.Ordinal);
+            return storedStrongEtag &&
+                   currentStrongEtag &&
+                   string.Equals(EntityTag, entityTag, StringComparison.Ordinal);
         }
         if (!string.IsNullOrWhiteSpace(LastModified) || !string.IsNullOrWhiteSpace(lastModified))
         {
             return string.Equals(LastModified, lastModified, StringComparison.Ordinal);
         }
-        // No validator at all: resuming would be a coin flip on whether the bytes still
-        // line up, so refuse and restart cleanly.
+        // No strong validator at all: resuming would be a coin flip on whether the bytes
+        // still line up, so refuse and restart cleanly.
         return false;
     }
 }

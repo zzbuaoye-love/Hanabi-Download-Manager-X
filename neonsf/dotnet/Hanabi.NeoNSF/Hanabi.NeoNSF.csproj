@@ -11,8 +11,9 @@
     <StripSymbols>true</StripSymbols>
     <!-- Required by the LibraryImport source generator used for FSCTL_SET_SPARSE. -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>1.0.0</Version>
-    <FileVersion>1.0.0.0</FileVersion>
+    <Version>1.0.0-rc.1</Version>
+    <FileVersion>1.0.0.1</FileVersion>
+    <InformationalVersion>1.0-rc1+b261128-nnsf-rc1</InformationalVersion>
     <Product>Hanabi NeoNSF Download Engine</Product>
     <Company>ZZBuAoYe</Company>
   </PropertyGroup>

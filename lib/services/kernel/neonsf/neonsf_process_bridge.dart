@@ -46,6 +46,8 @@ class NeoNsfProcessBridge {
   StreamSubscription<String>? _stdoutSubscription;
   StreamSubscription<String>? _stderrSubscription;
   Completer<Map<String, dynamic>>? _ready;
+  Future<Map<String, dynamic>>? _startingFuture;
+  Future<void> _stdinQueue = Future<void>.value();
   Map<String, dynamic>? _lastHandshake;
   Timer? _restartTimer;
   Timer? _heartbeatTimer;
@@ -55,6 +57,7 @@ class NeoNsfProcessBridge {
   bool _stopping = false;
   bool _startedOnce = false;
   bool _disposed = false;
+  bool _beating = false;
 
   Stream<Map<String, dynamic>> get events => _events.stream;
 
@@ -66,11 +69,32 @@ class NeoNsfProcessBridge {
   Future<Map<String, dynamic>> start({
     Duration timeout = const Duration(seconds: 8),
   }) async {
+    if (_disposed) {
+      throw StateError('NeoNsfProcessBridge has been disposed.');
+    }
     if (_process != null) {
       final ready = _ready;
       return ready == null ? <String, dynamic>{} : await ready.future;
     }
+    final existingStart = _startingFuture;
+    if (existingStart != null) {
+      return existingStart;
+    }
 
+    final future = _startInternal(timeout: timeout);
+    _startingFuture = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_startingFuture, future)) {
+        _startingFuture = null;
+      }
+    }
+  }
+
+  Future<Map<String, dynamic>> _startInternal({
+    required Duration timeout,
+  }) async {
     _stopping = false;
     _restartTimer?.cancel();
     _restartTimer = null;
@@ -92,24 +116,30 @@ class NeoNsfProcessBridge {
       mode: ProcessStartMode.normal,
     );
     _process = process;
+    _stdinQueue = Future<void>.value();
+    // Broken-pipe errors when the child exits abruptly surface on stdin.done.
+    unawaited(process.stdin.done.catchError((_) {}));
 
     _stdoutSubscription = process.stdout
-        .transform(utf8.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
         .listen(_handleLine, onError: _handleProcessError);
     _stderrSubscription = process.stderr
-        .transform(utf8.decoder)
+        .transform(const Utf8Decoder(allowMalformed: true))
         .transform(const LineSplitter())
-        .listen((line) {
-      if (line.trim().isNotEmpty) {
-        _events.add(<String, dynamic>{
-          'type': 'diagnostic',
-          'level': 'error',
-          'message': line,
-        });
-      }
-    });
-    unawaited(process.exitCode.then(_handleExit));
+        .listen(
+      (line) {
+        if (line.trim().isNotEmpty && !_events.isClosed) {
+          _events.add(<String, dynamic>{
+            'type': 'diagnostic',
+            'level': 'error',
+            'message': line,
+          });
+        }
+      },
+      onError: (_, __) {},
+    );
+    unawaited(process.exitCode.then((code) => _handleExit(process, code)));
 
     try {
       final handshake = await ready.future.timeout(timeout);
@@ -120,7 +150,9 @@ class NeoNsfProcessBridge {
       _startHeartbeat();
       return handshake;
     } catch (_) {
-      await stop(force: true);
+      // Do not flip _stopping to true here: a failed supervised restart must keep
+      // the restart loop alive instead of permanently disabling supervision.
+      await _stopProcess(force: true, markStopping: false);
       rethrow;
     }
   }
@@ -138,14 +170,22 @@ class NeoNsfProcessBridge {
     final requestId = 'dart-${++_requestSequence}';
     final completer = Completer<Map<String, dynamic>>();
     _pending[requestId] = completer;
-    process.stdin.writeln(jsonEncode(<String, dynamic>{
+    final encoded = jsonEncode(<String, dynamic>{
       'requestId': requestId,
       'command': command,
       if (payload != null) 'payload': payload,
-    }));
-    await process.stdin.flush();
+    });
 
     try {
+      final writeFuture = _stdinQueue.then((_) async {
+        if (!identical(_process, process)) {
+          throw StateError('NeoNSF process is no longer running.');
+        }
+        process.stdin.writeln(encoded);
+        await process.stdin.flush();
+      });
+      _stdinQueue = writeFuture.catchError((_) {});
+      await writeFuture;
       return await completer.future.timeout(timeout);
     } finally {
       _pending.remove(requestId);
@@ -198,10 +238,18 @@ class NeoNsfProcessBridge {
     return response['ok'] == true;
   }
 
-  Future<void> stop({bool force = false}) async {
-    _stopping = true;
-    _restartTimer?.cancel();
-    _restartTimer = null;
+  Future<void> stop({bool force = false}) =>
+      _stopProcess(force: force, markStopping: true);
+
+  Future<void> _stopProcess({
+    required bool force,
+    required bool markStopping,
+  }) async {
+    if (markStopping) {
+      _stopping = true;
+      _restartTimer?.cancel();
+      _restartTimer = null;
+    }
     _stopHeartbeat();
 
     final process = _process;
@@ -214,6 +262,9 @@ class NeoNsfProcessBridge {
     }
 
     try {
+      await _stdinQueue;
+    } catch (_) {}
+    try {
       await process.stdin.close();
     } catch (_) {}
     try {
@@ -221,7 +272,7 @@ class NeoNsfProcessBridge {
     } on TimeoutException {
       process.kill();
     }
-    await _clearProcess();
+    await _clearProcess(expectedProcess: process);
   }
 
   Future<void> dispose() async {
@@ -244,36 +295,47 @@ class NeoNsfProcessBridge {
   }
 
   Future<void> _beat() async {
-    if (_process == null || _stopping) return;
+    if (_beating || _process == null || _stopping || _disposed) return;
+    _beating = true;
     try {
-      final response = await command(
-        'ping',
-        timeout: const Duration(seconds: 5),
-      );
-      if (response['ok'] == true) {
-        _missedHeartbeats = 0;
-        return;
+      try {
+        final response = await command(
+          'ping',
+          timeout: const Duration(seconds: 5),
+        );
+        if (response['ok'] == true) {
+          _missedHeartbeats = 0;
+          return;
+        }
+        _missedHeartbeats++;
+      } catch (_) {
+        _missedHeartbeats++;
       }
-      _missedHeartbeats++;
-    } catch (_) {
-      _missedHeartbeats++;
+
+      if (_missedHeartbeats < _maxMissedHeartbeats) return;
+
+      // Alive but wedged. Killing it routes through the normal exit handler, which
+      // restarts it and lets the kernel re-enqueue from the native checkpoints.
+      if (!_events.isClosed) {
+        _events.add(<String, dynamic>{
+          'type': 'diagnostic',
+          'level': 'error',
+          'message':
+              'NeoNSF missed $_missedHeartbeats heartbeats; recycling the sidecar.',
+        });
+      }
+      _missedHeartbeats = 0;
+      _process?.kill();
+    } finally {
+      _beating = false;
     }
-
-    if (_missedHeartbeats < _maxMissedHeartbeats) return;
-
-    // Alive but wedged. Killing it routes through the normal exit handler, which
-    // restarts it and lets the kernel re-enqueue from the native checkpoints.
-    _events.add(<String, dynamic>{
-      'type': 'diagnostic',
-      'level': 'error',
-      'message':
-          'NeoNSF missed $_missedHeartbeats heartbeats; recycling the sidecar.',
-    });
-    _missedHeartbeats = 0;
-    _process?.kill();
   }
 
-  Future<void> _handleExit(int exitCode) async {
+  Future<void> _handleExit(Process exited, int exitCode) async {
+    if (!identical(_process, exited)) {
+      return;
+    }
+
     final ready = _ready;
     if (ready != null && !ready.isCompleted) {
       ready.completeError(
@@ -298,7 +360,7 @@ class NeoNsfProcessBridge {
         'willRestart': willRestart,
       });
     }
-    await _clearProcess();
+    await _clearProcess(expectedProcess: exited);
 
     if (willRestart) {
       _scheduleRestart();
@@ -387,13 +449,18 @@ class NeoNsfProcessBridge {
     }
   }
 
-  Future<void> _clearProcess() async {
-    await _stdoutSubscription?.cancel();
-    await _stderrSubscription?.cancel();
+  Future<void> _clearProcess({Process? expectedProcess}) async {
+    if (expectedProcess != null && !identical(_process, expectedProcess)) {
+      return;
+    }
+    final stdoutSub = _stdoutSubscription;
+    final stderrSub = _stderrSubscription;
     _stdoutSubscription = null;
     _stderrSubscription = null;
     _process = null;
     _ready = null;
+    await stdoutSub?.cancel();
+    await stderrSub?.cancel();
   }
 
   static NeoNsfLaunchSpec resolveDefaultLaunchSpec() {

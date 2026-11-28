@@ -68,15 +68,16 @@ class NsfxResolvedProxy {
   bool get hasProxy => !isDirect;
   bool get isManual => hasProxy && !usesSystemSettings;
 
-  bool get supportsHttpBasicAuth =>
+  bool get hasAuthCredentials =>
       !isDirect &&
       !usesSystemSettings &&
-      type != 'socks5' &&
       requiresAuth &&
       username != null &&
       username!.isNotEmpty &&
       password != null &&
       password!.isNotEmpty;
+
+  bool get supportsHttpBasicAuth => hasAuthCredentials && type != 'socks5';
 
   String get identity {
     if (isDirect) {
@@ -85,7 +86,7 @@ class NsfxResolvedProxy {
     if (usesSystemSettings) {
       return 'system';
     }
-    final authKey = supportsHttpBasicAuth ? '${username!}:${password!}' : '';
+    final authKey = hasAuthCredentials ? '${username!}:${password!}' : '';
     return '$type://$host:$port|$authKey';
   }
 
@@ -190,15 +191,17 @@ class NsfxProxyRuntime {
   }
 
   static Future<void> stopSystemProxyObserver() async {
+    final pendingStart = _windowsSystemProxyObserverStartFuture;
+    if (pendingStart != null) {
+      try {
+        await pendingStart;
+      } catch (_) {}
+    }
+
     final isolate = _windowsSystemProxyObserverIsolate;
     if (isolate == null) {
       _cleanupWindowsSystemObserverState();
       return;
-    }
-
-    final pendingStart = _windowsSystemProxyObserverStartFuture;
-    if (pendingStart != null) {
-      await pendingStart;
     }
 
     final completer =
@@ -326,7 +329,7 @@ class NsfxProxyRuntime {
 
     final scheme = proxy.type == 'socks5' ? 'socks5' : 'http';
     String auth = '';
-    if (proxy.supportsHttpBasicAuth) {
+    if (proxy.hasAuthCredentials) {
       final user = Uri.encodeComponent(proxy.username!);
       final pass = Uri.encodeComponent(proxy.password!);
       auth = '$user:$pass@';
@@ -342,7 +345,9 @@ class NsfxProxyRuntime {
     Uri uri, {
     String? bypassList,
   }) {
-    if (_shouldBypassProxy(uri) || _shouldBypassRawList(uri, bypassList)) {
+    final allowLoopbackProxy = _hasNegatedLoopback(bypassList);
+    if (_shouldBypassProxy(uri, allowLoopbackProxy: allowLoopbackProxy) ||
+        _shouldBypassRawList(uri, bypassList)) {
       return const NsfxResolvedProxy.direct();
     }
 
@@ -376,7 +381,9 @@ class NsfxProxyRuntime {
     Uri uri, {
     String? bypassList,
   }) {
-    if (_shouldBypassProxy(uri) || _shouldBypassRawList(uri, bypassList)) {
+    final allowLoopbackProxy = _hasNegatedLoopback(bypassList);
+    if (_shouldBypassProxy(uri, allowLoopbackProxy: allowLoopbackProxy) ||
+        _shouldBypassRawList(uri, bypassList)) {
       return 'DIRECT';
     }
 
@@ -486,11 +493,12 @@ class NsfxProxyRuntime {
   }
 
   static NsfxResolvedProxy _resolveWindowsSystemProxy(Uri uri) {
-    if (_shouldBypassProxy(uri)) {
+    final config = _getWindowsSystemProxyConfig();
+    final allowLoopbackProxy = _hasNegatedLoopback(config?.proxyBypass);
+    if (_shouldBypassProxy(uri, allowLoopbackProxy: allowLoopbackProxy)) {
       return const NsfxResolvedProxy.direct();
     }
 
-    final config = _getWindowsSystemProxyConfig();
     if (config == null) {
       return const NsfxResolvedProxy.system();
     }
@@ -595,16 +603,21 @@ class NsfxProxyRuntime {
             ? 0
             : stopEventHandle.address;
 
-    _windowsSystemProxyObserverIsolate = await Isolate.spawn(
-      _windowsSystemProxyRegistryObserverMain,
-      <Object?>[
-        events.sendPort,
-        _windowsSystemProxyObserverStopEventAddress,
-      ],
-      errorsAreFatal: false,
-      onError: errors.sendPort,
-      onExit: exit.sendPort,
-    );
+    try {
+      _windowsSystemProxyObserverIsolate = await Isolate.spawn(
+        _windowsSystemProxyRegistryObserverMain,
+        <Object?>[
+          events.sendPort,
+          _windowsSystemProxyObserverStopEventAddress,
+        ],
+        errorsAreFatal: false,
+        onError: errors.sendPort,
+        onExit: exit.sendPort,
+      );
+    } catch (_) {
+      _cleanupWindowsSystemObserverState();
+      rethrow;
+    }
   }
 
   static void _handleWindowsSystemProxyObserverMessage(dynamic message) {
@@ -901,8 +914,11 @@ class NsfxProxyRuntime {
     return (uri.host.trim(), uri.hasPort ? uri.port : defaultPort);
   }
 
-  static bool _shouldBypassProxy(Uri uri) {
-    if (_isLocalHost(uri.host)) {
+  static bool _shouldBypassProxy(
+    Uri uri, {
+    bool allowLoopbackProxy = false,
+  }) {
+    if (!allowLoopbackProxy && _isLocalHost(uri.host)) {
       return true;
     }
 
@@ -910,6 +926,15 @@ class NsfxProxyRuntime {
         Platform.environment['no_proxy'] ??
         '';
     return _shouldBypassRawList(uri, noProxy);
+  }
+
+  static bool _hasNegatedLoopback(String? rawBypassList) {
+    for (final entry in _splitBypassEntries(rawBypassList)) {
+      if (entry.toLowerCase() == '<-loopback>') {
+        return true;
+      }
+    }
+    return false;
   }
 
   static bool _shouldBypassRawList(Uri uri, String? rawBypassList) {
@@ -942,7 +967,12 @@ class NsfxProxyRuntime {
       return false;
     }
 
-    if (normalized == '*' || normalized == '<-loopback>') {
+    // Chromium/Windows ProxyOverride `<-loopback>` disables the implicit loopback
+    // bypass (meaning loopback SHOULD be proxied); it is NOT a wildcard bypass.
+    if (normalized == '<-loopback>') {
+      return false;
+    }
+    if (normalized == '*') {
       return true;
     }
     if (normalized == '<local>') {

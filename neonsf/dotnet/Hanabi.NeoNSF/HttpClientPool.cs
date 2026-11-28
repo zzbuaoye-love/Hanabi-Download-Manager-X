@@ -22,13 +22,15 @@ internal sealed class HttpClientPool : IDisposable
 {
     private const int MaxConnectCandidates = 4;
     private const int ConnectStaggerMilliseconds = 250;
+    private const int MaxActiveClients = 128;
 
     private readonly ConcurrentDictionary<ClientKey, HttpClient> _clients = new();
-    private bool _disposed;
+    private readonly ConcurrentQueue<HttpClient> _retired = new();
+    private int _disposed;
 
     public HttpClient Get(TransferSpec spec, int lane = 0)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         var proxy = spec.Proxy;
         var key = new ClientKey(
             lane,
@@ -41,12 +43,27 @@ internal sealed class HttpClientPool : IDisposable
             proxy?.Port ?? 0,
             proxy?.Username ?? string.Empty,
             proxy?.Password ?? string.Empty);
+        if (_clients.Count >= MaxActiveClients && !_clients.ContainsKey(key))
+        {
+            foreach (var staleKey in _clients.Keys)
+            {
+                if (_clients.TryRemove(staleKey, out var evicted))
+                {
+                    _retired.Enqueue(evicted);
+                    if (_clients.Count < MaxActiveClients)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
         return _clients.GetOrAdd(key, static k => CreateClient(k));
     }
 
     /// <summary>
-    /// Drops a lane's pooled sockets so the next attempt reconnects, which usually
-    /// lands on a different CDN edge. Used when a lane stalls or errors out.
+    /// Detaches a lane's pooled client so the next attempt reconnects on a fresh
+    /// socket/edge without aborting active requests from sibling concurrent transfers
+    /// sharing the same lane key.
     /// </summary>
     public void RecycleLane(TransferSpec spec, int lane)
     {
@@ -64,7 +81,10 @@ internal sealed class HttpClientPool : IDisposable
             proxy?.Password ?? string.Empty);
         if (_clients.TryRemove(key, out var client))
         {
-            client.Dispose();
+            // Do not call client.Dispose() immediately: another concurrent transfer
+            // may still have an in-flight stream on this shared HttpClient. Sockets
+            // close automatically after PooledConnectionIdleTimeout or on pool Dispose.
+            _retired.Enqueue(client);
         }
     }
 
@@ -72,8 +92,9 @@ internal sealed class HttpClientPool : IDisposable
     {
         var handler = new SocketsHttpHandler
         {
-            AllowAutoRedirect = true,
-            MaxAutomaticRedirections = 10,
+            // Redirects are followed manually in NeoNsfEngine so manually-attached
+            // Cookie / Authorization headers are stripped on every cross-origin hop.
+            AllowAutoRedirect = false,
             AutomaticDecompression = DecompressionMethods.None,
             ConnectTimeout = TimeSpan.FromSeconds(key.ConnectionTimeoutSeconds),
             EnableMultipleHttp2Connections = true,
@@ -95,7 +116,7 @@ internal sealed class HttpClientPool : IDisposable
             handler.SslOptions.RemoteCertificateValidationCallback = static (_, _, _, _) => true;
         }
 
-        if (!string.IsNullOrWhiteSpace(key.ProxyHost))
+        if (!string.IsNullOrWhiteSpace(key.ProxyHost) && key.ProxyPort is >= 1 and <= 65535)
         {
             var scheme = key.ProxyType.ToLowerInvariant() switch
             {
@@ -104,7 +125,14 @@ internal sealed class HttpClientPool : IDisposable
                 "https" => "https",
                 _ => "http",
             };
-            var webProxy = new WebProxy(new Uri($"{scheme}://{key.ProxyHost}:{key.ProxyPort}"));
+            var host = key.ProxyHost.Trim();
+            if (host.Contains("://", StringComparison.Ordinal) &&
+                Uri.TryCreate(host, UriKind.Absolute, out var parsedProxy))
+            {
+                host = parsedProxy.Host;
+            }
+            var proxyUri = new UriBuilder(scheme, host, key.ProxyPort).Uri;
+            var webProxy = new WebProxy(proxyUri);
             if (!string.IsNullOrWhiteSpace(key.ProxyUsername))
             {
                 webProxy.Credentials = new NetworkCredential(key.ProxyUsername, key.ProxyPassword);
@@ -278,16 +306,19 @@ internal sealed class HttpClientPool : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
-        _disposed = true;
         foreach (var client in _clients.Values)
         {
             client.Dispose();
         }
         _clients.Clear();
+        while (_retired.TryDequeue(out var retired))
+        {
+            retired.Dispose();
+        }
     }
 
     private sealed record ClientKey(
