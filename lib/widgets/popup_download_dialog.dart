@@ -1,13 +1,16 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:provider/provider.dart';
-import '../models/download_intent.dart';
-import '../services/integrated_download_service.dart';
-import '../services/kernel/next/downloader/download_header_builder.dart';
-import '../models/download_task.dart';
-import '../theme/app_theme.dart';
 import '../l10n/app_localizations.dart';
-import 'animated_notifications.dart';
+import '../models/download_intent.dart';
+import '../models/download_task.dart';
+import '../popup/miuix_popup_kit.dart';
+import '../services/integrated_download_service.dart';
+import '../services/kernel/kernel_manager.dart';
+import '../services/kernel/next/downloader/download_header_builder.dart';
+import '../theme/app_theme.dart';
 import '../utils/fluent_icons.dart' as CustomIcons;
+import 'animated_notifications.dart';
+import 'file_icon_widget.dart';
 
 enum _DuplicateAction {
   useExisting,
@@ -15,7 +18,8 @@ enum _DuplicateAction {
   cancel,
 }
 
-// 弹窗下载对话框
+/// Embedded fallback download popup dialog using the shared Miuix 0.9.5-beta03
+/// popup component kit.
 class PopupDownloadDialog extends StatefulWidget {
   final String url;
   final String? suggestedFilename;
@@ -46,6 +50,7 @@ class _PopupDownloadDialogState extends State<PopupDownloadDialog> {
   late TextEditingController _urlController;
   late TextEditingController _fileNameController;
   bool _isLoading = false;
+  String? _inlineError;
   String _defaultFileName = 'download';
   String? _parsedFileName;
   String? _lastSuggestedFileName;
@@ -53,6 +58,7 @@ class _PopupDownloadDialogState extends State<PopupDownloadDialog> {
   bool _isUpdatingFileNameProgrammatically = false;
 
   AppLocalizations get t => AppLocalizations.of(context)!;
+  MiuixPopupColors get _miuix => MiuixPopupColors.of(context);
 
   @override
   void initState() {
@@ -104,7 +110,43 @@ class _PopupDownloadDialogState extends State<PopupDownloadDialog> {
   }
 
   String _extractFilenameFromUrl(String url) {
-    return DownloadIntent.parse(url).suggestedFileName() ?? _defaultFileName;
+    final raw =
+        DownloadIntent.parse(url).suggestedFileName() ?? _defaultFileName;
+    final cleaned = raw
+        .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '_')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim()
+        .replaceAll(RegExp(r'[. ]+$'), '');
+    return cleaned.isEmpty ? _defaultFileName : cleaned;
+  }
+
+  String _currentFileName() {
+    final typed = _fileNameController.text.trim();
+    if (typed.isNotEmpty) return typed;
+    final parsed = (_parsedFileName ?? '').trim();
+    if (parsed.isNotEmpty) return parsed;
+    return _defaultFileName;
+  }
+
+  String _currentExtensionLabel() {
+    final name = _currentFileName();
+    final dotIndex = name.lastIndexOf('.');
+    if (dotIndex > -1 && dotIndex < name.length - 1) {
+      return name.substring(dotIndex + 1).toUpperCase();
+    }
+    return '--';
+  }
+
+  String _formatBytes(int bytes) {
+    if (bytes <= 0) return '';
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    if (bytes < 1024 * 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 
   void _onUrlChanged() {
@@ -113,7 +155,10 @@ class _PopupDownloadDialogState extends State<PopupDownloadDialog> {
       final shouldClearSuggestedName = !_hasUserEditedFileName &&
           (_fileNameController.text.trim().isEmpty ||
               _fileNameController.text.trim() == _lastSuggestedFileName);
-      setState(() => _parsedFileName = null);
+      setState(() {
+        _parsedFileName = null;
+        _inlineError = null;
+      });
       if (shouldClearSuggestedName) {
         _setFileNameFromSuggestion('');
       }
@@ -128,7 +173,10 @@ class _PopupDownloadDialogState extends State<PopupDownloadDialog> {
         !_hasUserEditedFileName ||
         (previousSuggestion != null && currentFileName == previousSuggestion);
 
-    setState(() => _parsedFileName = nextSuggestedName);
+    setState(() {
+      _parsedFileName = nextSuggestedName;
+      _inlineError = null;
+    });
     _lastSuggestedFileName = nextSuggestedName;
 
     if (shouldApplySuggestion) {
@@ -143,7 +191,10 @@ class _PopupDownloadDialogState extends State<PopupDownloadDialog> {
 
     final text = _fileNameController.text.trim();
     final suggestion = _lastSuggestedFileName?.trim();
-    _hasUserEditedFileName = text.isNotEmpty && text != (suggestion ?? '');
+    setState(() {
+      _hasUserEditedFileName = text.isNotEmpty && text != (suggestion ?? '');
+      _inlineError = null;
+    });
   }
 
   void _setFileNameFromSuggestion(String value) {
@@ -157,258 +208,297 @@ class _PopupDownloadDialogState extends State<PopupDownloadDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final miuix = _miuix;
     final dialogWidth =
         (MediaQuery.sizeOf(context).width - 32).clamp(320.0, 520.0).toDouble();
-    return Container(
-      width: dialogWidth,
-      decoration: BoxDecoration(
-        color: AppTheme.bgLayer1.withValues(alpha: 0.95),
-        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-        border: Border.all(
-          color: AppTheme.borderSubtle.withValues(alpha: 0.6),
-          width: 1,
+    final maxDialogHeight =
+        (MediaQuery.sizeOf(context).height - 48).clamp(260.0, 620.0).toDouble();
+
+    return MiuixPopupThemeBridge(
+      child: MiuixGlassEntrance(
+        initialScale: 0.96,
+        child: Container(
+          width: dialogWidth,
+          constraints: BoxConstraints(maxHeight: maxDialogHeight),
+          decoration: ShapeDecoration(
+            shape: miuixSquircleBorder(MiuixPopupMetrics.windowRadius),
+            shadows: AppTheme.shadowLg,
+          ),
+          child: MiuixPopupGlassHost(
+            colors: miuix,
+            backgroundColor: miuix.surface,
+            translucent: false,
+            expand: false,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: MiuixPopupMetrics.horizontalInset,
+                vertical: MiuixPopupMetrics.verticalInset,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _buildHeader(),
+                  const SizedBox(height: MiuixPopupMetrics.sectionGap),
+                  Flexible(
+                    child: ScrollConfiguration(
+                      behavior: ScrollConfiguration.of(context).copyWith(
+                        scrollbars: false,
+                      ),
+                      child: SingleChildScrollView(
+                        physics: const ClampingScrollPhysics(),
+                        child: _buildContent(),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: MiuixPopupMetrics.contentToActionsGap),
+                  _buildActions(),
+                ],
+              ),
+            ),
+          ),
         ),
-        boxShadow: AppTheme.shadowLg,
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          _buildHeader(),
-          _buildContent(),
-          _buildActions(),
-        ],
       ),
     );
   }
 
   Widget _buildHeader() {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: AppTheme.bgLayer2.withValues(alpha: 0.5),
-        borderRadius: const BorderRadius.only(
-          topLeft: Radius.circular(AppTheme.radiusLg),
-          topRight: Radius.circular(AppTheme.radiusLg),
+    final miuix = _miuix;
+    final sizeHint = widget.expectedSizeHint != null &&
+            widget.expectedSizeHint! > 0
+        ? _formatBytes(widget.expectedSizeHint!)
+        : '';
+
+    return Row(
+      children: [
+        MiuixPopupCard(
+          colors: miuix,
+          radius: 13,
+          padding: EdgeInsets.zero,
+          child: SizedBox.square(
+            dimension: 42,
+            child: Center(
+              child: FileIconWidget(
+                fileName: _currentFileName(),
+                size: 24,
+              ),
+            ),
+          ),
         ),
-        border: Border(
-          bottom: BorderSide(
-            color: AppTheme.borderSubtle.withValues(alpha: 0.5),
-            width: 1,
+        const SizedBox(width: 12),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      t.popupDownloadTitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: FluentTheme.of(context)
+                          .typography
+                          .bodyStrong
+                          ?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            color: miuix.onSurface,
+                            fontSize: 18,
+                            height: 1.2,
+                          ),
+                    ),
+                  ),
+                  if (sizeHint.isNotEmpty) ...[
+                    const SizedBox(width: 8),
+                    MiuixPopupTag(
+                      text: sizeHint,
+                      backgroundColor: miuix.tertiaryContainer,
+                      foregroundColor: miuix.onTertiaryContainer,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 3,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 2),
+              Text(
+                t.appTitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: FluentTheme.of(context).typography.caption?.copyWith(
+                      color: miuix.onSurfaceVariantSummary,
+                      fontSize: 12,
+                      height: 1.2,
+                    ),
+              ),
+            ],
           ),
         ),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 36,
-            height: 36,
-            decoration: BoxDecoration(
-              color: AppTheme.accentPrimary,
-              borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-            ),
-            child: Icon(
-              CustomIcons.FluentIcons.download,
-              size: 16,
-              color: Colors.white,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  t.popupDownloadTitle,
-                  style: FluentTheme.of(context).typography.body?.copyWith(
-                        fontWeight: FontWeight.w600,
-                        color: AppTheme.textPrimary,
-                        fontSize: 14,
-                      ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  t.appTitle,
-                  style: FluentTheme.of(context).typography.caption?.copyWith(
-                        color: AppTheme.textTertiary,
-                        fontSize: 11,
-                      ),
-                ),
-              ],
-            ),
-          ),
-          _CloseButton(onPressed: () => Navigator.of(context).pop()),
-        ],
-      ),
+        const SizedBox(width: 8),
+        MiuixPopupIconButton(
+          tooltip: t.popupDownloadActionClose,
+          icon: CustomIcons.FluentIcons.dismiss_24,
+          colors: miuix,
+          isDestructive: true,
+          onPressed: _isLoading ? null : () => Navigator.of(context).pop(),
+        ),
+      ],
     );
+  }
+
+  String _taskCapabilitySummary() {
+    final isZh =
+        Localizations.localeOf(context).languageCode.toLowerCase().startsWith(
+              'zh',
+            );
+    final url = _urlController.text.trim();
+    if (url.isEmpty) {
+      return isZh ? '请输入或粘贴下载链接' : 'Enter or paste a download link';
+    }
+    final intent = DownloadIntent.parse(url);
+    if (!intent.isRecognized) {
+      return isZh ? '未识别的链接格式' : 'Unrecognized link format';
+    }
+    final kernel = KernelManager().isNeoNsfSelected ? 'NeoNSF' : 'NSFX';
+    final hasSessionAuth = (widget.cookies?.trim().isNotEmpty ?? false) ||
+        (widget.referer?.trim().isNotEmpty ?? false) ||
+        (widget.headers?.isNotEmpty ?? false);
+    final hasKnownSize =
+        widget.expectedSizeHint != null && widget.expectedSizeHint! > 0;
+    return switch (intent.type) {
+      DownloadIntentType.http => <String>[
+          (intent.uri?.scheme ?? 'http').toUpperCase(),
+          isZh ? '$kernel 内核' : kernel,
+          if (hasKnownSize)
+            (isZh ? '支持分片续传' : 'Multi-segment ready')
+          else
+            (isZh ? '大小待探测' : 'Size pending probe'),
+          if (hasSessionAuth) (isZh ? '已附带凭证' : 'Auth attached'),
+        ].join(' · '),
+      DownloadIntentType.magnet => isZh
+          ? 'Magnet 磁力链接 · 交由扩展插件处理'
+          : 'Magnet link · Handled by plugin',
+      DownloadIntentType.torrentFile => isZh
+          ? 'Torrent 种子 · 交由扩展插件处理'
+          : 'Torrent file · Handled by plugin',
+      DownloadIntentType.ed2k => isZh
+          ? 'ED2K 链接 · 交由扩展插件处理'
+          : 'ED2K link · Handled by plugin',
+      DownloadIntentType.resolver || DownloadIntentType.custom => isZh
+          ? '扩展解析链接 · 将自动匹配处理器'
+          : 'Plugin resolver link · Auto-matched',
+      DownloadIntentType.unsupported =>
+        isZh ? '未识别的链接格式' : 'Unrecognized link format',
+    };
   }
 
   Widget _buildContent() {
-    return Padding(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _buildInfoLabel(
-              t.popupDownloadLinkLabel, CustomIcons.FluentIcons.link),
-          const SizedBox(height: 8),
-          Container(
-            decoration: BoxDecoration(
-              color: AppTheme.bgLayer2,
-              borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-              border: Border.all(color: AppTheme.borderSubtle),
-            ),
-            child: TextBox(
-              controller: _urlController,
-              placeholder: t.popupDownloadLinkPlaceholder,
-              maxLines: 2,
-              style: FluentTheme.of(context).typography.body,
-              decoration: WidgetStateProperty.all(const BoxDecoration()),
-            ),
-          ),
-          const SizedBox(height: 16),
-          _buildInfoLabel(
-              t.popupDownloadFileNameLabel, CustomIcons.FluentIcons.document),
-          const SizedBox(height: 8),
-          Container(
-            decoration: BoxDecoration(
-              color: AppTheme.bgLayer2,
-              borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-              border: Border.all(color: AppTheme.borderSubtle),
-            ),
-            child: TextBox(
-              controller: _fileNameController,
-              placeholder: t.popupDownloadFileNamePlaceholder,
-              style: FluentTheme.of(context).typography.body,
-              decoration: WidgetStateProperty.all(const BoxDecoration()),
-            ),
-          ),
-          const SizedBox(height: 16),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                colors: [
-                  AppTheme.accentPrimary.withValues(alpha: 0.1),
-                  AppTheme.accentPrimary.withValues(alpha: 0.05),
-                ],
-              ),
-              borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-              border: Border.all(
-                color: AppTheme.accentPrimary.withValues(alpha: 0.2),
-              ),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  width: 22,
-                  height: 22,
-                  decoration: BoxDecoration(
-                    color: AppTheme.accentPrimary.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Icon(
-                    CustomIcons.FluentIcons.info,
-                    size: 12,
-                    color: AppTheme.accentLight,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    t.popupDownloadFeatureHint,
-                    style: FluentTheme.of(context).typography.caption?.copyWith(
-                          color: AppTheme.accentLight,
-                          fontSize: 11,
-                        ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildInfoLabel(String label, IconData icon) {
-    return Row(
+    final miuix = _miuix;
+    final extension = _currentExtensionLabel();
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Icon(icon, size: 13, color: AppTheme.accentLight),
-        const SizedBox(width: 6),
-        Text(
-          label,
-          style: FluentTheme.of(context).typography.body?.copyWith(
-                fontWeight: FontWeight.w500,
-                fontSize: 13,
-                color: AppTheme.textPrimary,
+        MiuixPopupCard(
+          colors: miuix,
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              MiuixPopupTextField(
+                controller: _urlController,
+                label: t.popupDownloadLinkLabel,
+                placeholder: t.popupDownloadLinkPlaceholder,
+                leadingIcon: CustomIcons.FluentIcons.link_20,
+                colors: miuix,
+                maxLines: 2,
+                enabled: !_isLoading,
+                hasError: _inlineError != null,
+                onSubmitted: _isLoading ? null : _handleDownload,
               ),
+              const SizedBox(height: MiuixPopupMetrics.fieldGap),
+              MiuixPopupTextField(
+                controller: _fileNameController,
+                label: t.popupDownloadFileNameLabel,
+                placeholder: t.popupDownloadFileNamePlaceholder,
+                leadingIcon: CustomIcons.FluentIcons.document_20,
+                colors: miuix,
+                maxLines: 1,
+                enabled: !_isLoading,
+                onSubmitted: _isLoading ? null : _handleDownload,
+                trailing: extension == '--'
+                    ? null
+                    : ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 68),
+                        child: MiuixPopupTag(
+                          text: extension,
+                          backgroundColor: miuix.tertiaryContainer,
+                          foregroundColor: miuix.onTertiaryContainer,
+                        ),
+                      ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Row(
+            children: [
+              Icon(
+                CustomIcons.FluentIcons.info_20,
+                size: 13.5,
+                color: miuix.onSurfaceVariantSummary,
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  _taskCapabilitySummary(),
+                  style: FluentTheme.of(context).typography.caption?.copyWith(
+                        color: miuix.onSurfaceVariantSummary,
+                        fontSize: 11.5,
+                        height: 1.3,
+                      ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        MiuixErrorReveal(
+          errorText: _inlineError,
+          icon: CustomIcons.FluentIcons.error_badge,
+          colors: miuix,
         ),
       ],
     );
   }
 
   Widget _buildActions() {
-    return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: AppTheme.bgLayer2.withValues(alpha: 0.3),
-        borderRadius: const BorderRadius.only(
-          bottomLeft: Radius.circular(AppTheme.radiusLg),
-          bottomRight: Radius.circular(AppTheme.radiusLg),
-        ),
-        border: Border(
-          top: BorderSide(
-            color: AppTheme.borderSubtle.withValues(alpha: 0.5),
-            width: 1,
-          ),
-        ),
-      ),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.end,
-        children: [
-          Button(
+    final miuix = _miuix;
+    return Row(
+      children: [
+        Expanded(
+          child: MiuixPopupButton(
+            label: t.popupDownloadCancel,
+            icon: CustomIcons.FluentIcons.dismiss_20,
+            colors: miuix,
             onPressed: _isLoading ? null : () => Navigator.of(context).pop(),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-              child: Text(t.popupDownloadCancel),
-            ),
           ),
-          const SizedBox(width: 10),
-          FilledButton(
+        ),
+        const SizedBox(width: MiuixPopupMetrics.pairedActionGap),
+        Expanded(
+          child: MiuixPopupButton(
+            label: _isLoading ? t.popupDownloadAdding : t.popupDownloadStart,
+            icon: CustomIcons.FluentIcons.download,
+            colors: miuix,
+            isPrimary: true,
+            isLoading: _isLoading,
             onPressed: _isLoading ? null : _handleDownload,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-              child: _isLoading
-                  ? FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: ProgressRing(strokeWidth: 2),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(t.popupDownloadAdding),
-                        ],
-                      ),
-                    )
-                  : FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(CustomIcons.FluentIcons.download, size: 12),
-                          const SizedBox(width: 6),
-                          Text(t.popupDownloadStart),
-                        ],
-                      ),
-                    ),
-            ),
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
@@ -461,13 +551,13 @@ class _PopupDownloadDialogState extends State<PopupDownloadDialog> {
     var filename = _fileNameController.text.trim();
 
     if (url.isEmpty) {
-      await _showError(t.popupDownloadErrorMissingInfo);
+      setState(() => _inlineError = t.popupDownloadErrorMissingInfo);
       return;
     }
 
     final intent = DownloadIntent.parse(url);
     if (!intent.isRecognized) {
-      await _showError(t.popupDownloadErrorInvalidUrl);
+      setState(() => _inlineError = t.popupDownloadErrorInvalidUrl);
       return;
     }
 
@@ -500,9 +590,11 @@ class _PopupDownloadDialogState extends State<PopupDownloadDialog> {
         }
       }
 
-      setState(() => _isLoading = true);
+      setState(() {
+        _isLoading = true;
+        _inlineError = null;
+      });
 
-      // 传递浏览器的身份验证信息
       final taskId = await downloadService.addTask(
         intent.normalizedValue,
         filename,
@@ -527,66 +619,11 @@ class _PopupDownloadDialogState extends State<PopupDownloadDialog> {
       }
     } catch (e) {
       if (mounted) {
-        setState(() => _isLoading = false);
-        await _showError(t.popupDownloadErrorAddFailed(e.toString()));
+        setState(() {
+          _isLoading = false;
+          _inlineError = t.popupDownloadErrorAddFailed(e.toString());
+        });
       }
     }
-  }
-
-  Future<void> _showError(String message) async {
-    await showDialog(
-      context: context,
-      builder: (context) => ContentDialog(
-        title: Text(t.popupDownloadErrorTitle),
-        content: Text(message),
-        actions: [
-          FilledButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text(t.popupDownloadErrorConfirm),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// 关闭按钮
-class _CloseButton extends StatefulWidget {
-  final VoidCallback onPressed;
-
-  const _CloseButton({required this.onPressed});
-
-  @override
-  State<_CloseButton> createState() => _CloseButtonState();
-}
-
-class _CloseButtonState extends State<_CloseButton> {
-  bool _isHovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return MouseRegion(
-      onEnter: (_) => setState(() => _isHovered = true),
-      onExit: (_) => setState(() => _isHovered = false),
-      child: GestureDetector(
-        onTap: widget.onPressed,
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 150),
-          width: 28,
-          height: 28,
-          decoration: BoxDecoration(
-            color: _isHovered
-                ? AppTheme.statusError.withValues(alpha: 0.15)
-                : Colors.transparent,
-            borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-          ),
-          child: Icon(
-            CustomIcons.FluentIcons.chrome_close,
-            size: 10,
-            color: _isHovered ? AppTheme.statusError : AppTheme.textTertiary,
-          ),
-        ),
-      ),
-    );
   }
 }

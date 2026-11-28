@@ -5,6 +5,7 @@ import 'dart:math' as math;
 
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:http/http.dart' as http;
@@ -18,6 +19,7 @@ import '../theme/app_theme.dart';
 import '../utils/constants.dart';
 import '../utils/fluent_icons.dart' as CustomIcons;
 import '../widgets/file_icon_widget.dart';
+import 'miuix_popup_kit.dart';
 
 int? _readPositiveInt(Object? raw) {
   final value = raw is num ? raw.toInt() : int.tryParse('$raw');
@@ -173,6 +175,7 @@ Future<void> runPopupWindowApp(
 }) async {
   final binding = WidgetsFlutterBinding.ensureInitialized();
   await CustomIcons.FluentIcons.initialize();
+  unawaited(preloadMiuixGlassShaders());
   final launchData = PopupWindowLaunchData.fromArgs(args);
   final locale = parsePopupLocaleTag(launchData.localeTag) ??
       binding.platformDispatcher.locale;
@@ -192,6 +195,11 @@ class PopupWindowLaunchData {
     required this.windowTitle,
     this.debugPreviewStage,
     this.localeTag,
+    this.themeMode,
+    this.textScaleFactor,
+    this.fontFamily,
+    this.fontFamilyFallback = const [],
+    this.customFonts = const {},
     this.referer,
     this.userAgent,
     this.cookies,
@@ -206,12 +214,23 @@ class PopupWindowLaunchData {
   final String windowTitle;
   final String? debugPreviewStage;
   final String? localeTag;
+  final AppThemeMode? themeMode;
+  final double? textScaleFactor;
+  final String? fontFamily;
+  final List<String> fontFamilyFallback;
+  final Map<String, String> customFonts;
   final String? referer;
   final String? userAgent;
   final String? cookies;
   final Map<String, dynamic>? headers;
   final int? expectedSizeHint;
   final PopupWindowEffectConfig? windowEffect;
+
+  double? get safeTextScaleFactor => (textScaleFactor != null &&
+          textScaleFactor!.isFinite &&
+          textScaleFactor! > 0)
+      ? textScaleFactor
+      : null;
 
   PopupWindowLaunchData withWindowEffect(PopupWindowEffectConfig? effect) {
     return PopupWindowLaunchData(
@@ -221,6 +240,11 @@ class PopupWindowLaunchData {
       windowTitle: windowTitle,
       debugPreviewStage: debugPreviewStage,
       localeTag: localeTag,
+      themeMode: themeMode,
+      textScaleFactor: textScaleFactor,
+      fontFamily: fontFamily,
+      fontFamilyFallback: fontFamilyFallback,
+      customFonts: customFonts,
       referer: referer,
       userAgent: userAgent,
       cookies: cookies,
@@ -246,6 +270,30 @@ class PopupWindowLaunchData {
   factory PopupWindowLaunchData.fromJson(Map<Object?, Object?> json) {
     final headersRaw = json['headers'];
     final debugPreviewRaw = json['debug_preview'];
+    final rawThemeMode = json['theme_mode']?.toString().trim();
+    final rawScale = json['scale_factor'];
+    final parsedScale = rawScale is num
+        ? rawScale.toDouble()
+        : double.tryParse(rawScale?.toString() ?? '');
+    final rawFontFamily = json['font_family']?.toString().trim();
+    final rawFontFallbacks = json['font_family_fallback'];
+    final parsedFontFallbacks = rawFontFallbacks is List
+        ? rawFontFallbacks
+            .map((e) => e?.toString().trim() ?? '')
+            .where((e) => e.isNotEmpty)
+            .toList()
+        : const <String>[];
+    final rawCustomFonts = json['custom_fonts'];
+    final parsedCustomFonts = rawCustomFonts is Map
+        ? <String, String>{
+            for (final entry in rawCustomFonts.entries)
+              if (entry.key != null &&
+                  entry.value != null &&
+                  entry.key.toString().trim().isNotEmpty &&
+                  entry.value.toString().trim().isNotEmpty)
+                entry.key.toString().trim(): entry.value.toString().trim(),
+          }
+        : const <String, String>{};
     return PopupWindowLaunchData(
       url: json['url']?.toString() ?? '',
       filename: json['filename']?.toString(),
@@ -259,6 +307,18 @@ class PopupWindowLaunchData {
           ? debugPreviewRaw['stage']?.toString()
           : json['debug_preview_stage']?.toString(),
       localeTag: json['locale']?.toString(),
+      themeMode: (rawThemeMode != null && rawThemeMode.isNotEmpty)
+          ? AppThemeModeStorage.fromStorageValue(rawThemeMode)
+          : null,
+      textScaleFactor:
+          (parsedScale != null && parsedScale.isFinite && parsedScale > 0)
+              ? parsedScale
+              : null,
+      fontFamily: (rawFontFamily != null && rawFontFamily.isNotEmpty)
+          ? rawFontFamily
+          : null,
+      fontFamilyFallback: parsedFontFallbacks,
+      customFonts: parsedCustomFonts,
       referer: json['referer']?.toString(),
       userAgent: (json['user_agent'] ?? json['userAgent'])?.toString(),
       cookies: json['cookies']?.toString(),
@@ -321,12 +381,20 @@ _PopupWindowStage? _parsePopupWindowStage(String? value) {
   };
 }
 
-const int _popupComposeWindowHeight = 388;
-const int _popupComposeWindowHeightWithError = 424;
-const int _popupProgressWindowHeight = 280;
-const int _popupProgressWindowHeightWithError = 404;
-const int _popupCompletedWindowHeight = 272;
-const double _popupMinimumContentWidth = 460;
+const double _popupHorizontalInset = MiuixPopupMetrics.horizontalInset;
+const double _popupVerticalInset = MiuixPopupMetrics.verticalInset;
+const double _popupSectionGap = MiuixPopupMetrics.sectionGap;
+const double _popupActionsInset = MiuixPopupMetrics.contentToActionsGap;
+const double _popupPairedActionGap = MiuixPopupMetrics.pairedActionGap;
+
+String sanitizePopupFileName(String raw) {
+  final cleaned = raw
+      .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '_')
+      .replaceAll(RegExp(r'\s+'), ' ')
+      .trim()
+      .replaceAll(RegExp(r'[. ]+$'), '');
+  return cleaned;
+}
 
 class _PopupSegmentSnapshot {
   const _PopupSegmentSnapshot({
@@ -355,6 +423,7 @@ class _PopupTaskSnapshot {
   const _PopupTaskSnapshot({
     required this.taskId,
     required this.fileName,
+    this.filePath,
     required this.status,
     required this.progress,
     required this.downloadedSize,
@@ -367,6 +436,7 @@ class _PopupTaskSnapshot {
 
   final String taskId;
   final String fileName;
+  final String? filePath;
   final String status;
   final double progress;
   final int downloadedSize;
@@ -387,6 +457,7 @@ class _PopupTaskSnapshot {
   _PopupTaskSnapshot copyWith({
     String? taskId,
     String? fileName,
+    String? filePath,
     String? status,
     double? progress,
     int? downloadedSize,
@@ -400,6 +471,7 @@ class _PopupTaskSnapshot {
     return _PopupTaskSnapshot(
       taskId: taskId ?? this.taskId,
       fileName: fileName ?? this.fileName,
+      filePath: filePath ?? this.filePath,
       status: status ?? this.status,
       progress: progress ?? this.progress,
       downloadedSize: downloadedSize ?? this.downloadedSize,
@@ -413,9 +485,12 @@ class _PopupTaskSnapshot {
 
   factory _PopupTaskSnapshot.fromJson(Map<String, dynamic> json) {
     final segmentsRaw = json['segments'];
+    final rawFilePath = json['file_path']?.toString().trim();
     return _PopupTaskSnapshot(
       taskId: json['task_id']?.toString() ?? '',
       fileName: json['filename']?.toString() ?? '',
+      filePath:
+          (rawFilePath != null && rawFilePath.isNotEmpty) ? rawFilePath : null,
       status: json['status']?.toString() ?? 'pending',
       progress: _asDouble(json['progress']).clamp(0, 100).toDouble(),
       downloadedSize: _asInt(json['downloaded_size']),
@@ -471,6 +546,7 @@ class _PopupWindowAppState extends State<PopupWindowApp>
     with WidgetsBindingObserver {
   late PopupWindowLaunchData _launchData;
   late Locale _locale;
+  final Set<String> _loadedCustomFonts = <String>{};
 
   @override
   void initState() {
@@ -479,6 +555,31 @@ class _PopupWindowAppState extends State<PopupWindowApp>
     _locale = widget.locale;
     WidgetsBinding.instance.addObserver(this);
     _popupWindowChannel.setMethodCallHandler(_handleAppMethodCall);
+    unawaited(_ensureCustomFontsLoaded(_launchData.customFonts));
+  }
+
+  Future<void> _ensureCustomFontsLoaded(Map<String, String> customFonts) async {
+    if (customFonts.isEmpty) return;
+    var loadedAny = false;
+    for (final entry in customFonts.entries) {
+      final cacheKey = '${entry.key}|${entry.value}';
+      if (_loadedCustomFonts.contains(cacheKey)) continue;
+      try {
+        final file = File(entry.value);
+        if (!await file.exists()) continue;
+        final bytes = await file.readAsBytes();
+        final loader = FontLoader(entry.key)
+          ..addFont(Future.value(ByteData.view(bytes.buffer)));
+        await loader.load();
+        _loadedCustomFonts.add(cacheKey);
+        loadedAny = true;
+      } catch (e) {
+        debugPrint('Failed to load popup custom font ${entry.key}: $e');
+      }
+    }
+    if (loadedAny && mounted) {
+      setState(() {});
+    }
   }
 
   @override
@@ -536,6 +637,7 @@ class _PopupWindowAppState extends State<PopupWindowApp>
           _launchData = launchData;
           _locale = locale;
         });
+        unawaited(_ensureCustomFontsLoaded(launchData.customFonts));
       }
       return true;
     } catch (e) {
@@ -546,8 +648,16 @@ class _PopupWindowAppState extends State<PopupWindowApp>
 
   @override
   Widget build(BuildContext context) {
+    final effectiveThemeMode = _launchData.themeMode ??
+        widget.themeConfig?.themeMode ??
+        AppThemeMode.system;
+    final effectiveScaleFactor = (_launchData.safeTextScaleFactor ??
+            widget.themeConfig?.safeTextScaleFactor ??
+            1.0)
+        .clamp(0.85, 1.35)
+        .toDouble();
     final baseTheme = AppTheme.themeDataForMode(
-      widget.themeConfig?.themeMode ?? AppThemeMode.system,
+      effectiveThemeMode,
       platformBrightness:
           WidgetsBinding.instance.platformDispatcher.platformBrightness,
       classicControlVisuals: widget.themeConfig?.classicControlVisuals ?? true,
@@ -557,10 +667,14 @@ class _PopupWindowAppState extends State<PopupWindowApp>
       classicControlVisuals: widget.themeConfig?.classicControlVisuals ?? true,
     );
     final typography = baseTheme.typography;
-    final fontFamily = widget.themeConfig?.fontFamily.trim() ?? '';
-    final fontFallbacks =
-        widget.themeConfig?.fontFamilyFallback ?? const <String>[];
-    final appliedTheme = widget.themeConfig?.hasFontFamily == true
+    final rawFamily =
+        (_launchData.fontFamily ?? widget.themeConfig?.fontFamily ?? '').trim();
+    final fontFamily = rawFamily.isNotEmpty ? rawFamily : null;
+    final fontFallbacks = _launchData.fontFamilyFallback.isNotEmpty
+        ? _launchData.fontFamilyFallback
+        : (widget.themeConfig?.fontFamilyFallback ?? const <String>[]);
+    final hasFontOverride = fontFamily != null || fontFallbacks.isNotEmpty;
+    final appliedTheme = hasFontOverride
         ? baseTheme.copyWith(
             typography: Typography.raw(
               body: typography.body?.copyWith(
@@ -602,7 +716,11 @@ class _PopupWindowAppState extends State<PopupWindowApp>
     return FluentApp(
       title: 'Hanabi Download Pop',
       debugShowCheckedModeBanner: false,
-      theme: appliedTheme,
+      theme: appliedTheme.copyWith(
+        focusTheme: const FocusThemeData(
+          borderRadius: BorderRadius.all(Radius.circular(14)),
+        ),
+      ),
       locale: _locale,
       supportedLocales: AppLocalizations.supportedLocales,
       localizationsDelegates: const [
@@ -614,7 +732,7 @@ class _PopupWindowAppState extends State<PopupWindowApp>
       ],
       builder: (context, child) {
         Widget content = child ?? const SizedBox.shrink();
-        if (widget.themeConfig?.hasFontFamily == true) {
+        if (hasFontOverride) {
           content = DefaultTextStyle.merge(
             style: TextStyle(
               fontFamily: fontFamily,
@@ -626,17 +744,19 @@ class _PopupWindowAppState extends State<PopupWindowApp>
         if (_disableWindowsSemanticsWorkaround) {
           content = ExcludeSemantics(child: content);
         }
-        final scaleFactor = widget.themeConfig?.safeTextScaleFactor ?? 1.0;
         return MediaQuery(
           data: MediaQuery.of(context).copyWith(
-            textScaler: TextScaler.linear(scaleFactor),
+            textScaler: TextScaler.linear(effectiveScaleFactor),
           ),
           child: content,
         );
       },
-      home: PopupWindowPage(
-        key: ValueKey(_launchData.windowTitle),
-        launchData: _launchData,
+      home: MiuixPopupThemeBridge(
+        child: PopupWindowPage(
+          key: ValueKey(_launchData.windowTitle),
+          launchData: _launchData,
+          textScaleFactor: effectiveScaleFactor,
+        ),
       ),
     );
   }
@@ -646,9 +766,13 @@ class PopupWindowPage extends StatefulWidget {
   const PopupWindowPage({
     super.key,
     required this.launchData,
+    this.textScaleFactor = 1.0,
+    this.enableNativeWindowSync = true,
   });
 
   final PopupWindowLaunchData launchData;
+  final double textScaleFactor;
+  final bool enableNativeWindowSync;
 
   @override
   State<PopupWindowPage> createState() => _PopupWindowPageState();
@@ -659,11 +783,13 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
   late final TextEditingController _fileNameController;
   late final TextEditingController _savePathController;
   Timer? _progressPollTimer;
+  Timer? _copiedPathResetTimer;
 
   bool _isSubmitting = false;
   bool _isTransferActionBusy = false;
   bool _progressPollInFlight = false;
   bool _windowVisible = true;
+  bool _requestDetailsExpanded = false;
   String? _errorText;
   String? _parsedFileName;
   String? _lastSuggestedFileName;
@@ -671,6 +797,9 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
   bool _isUpdatingFileNameProgrammatically = false;
   String _defaultFileName = 'download';
   bool _windowHeightSyncScheduled = false;
+  final _headerKey = GlobalKey();
+  final _bodyKey = GlobalKey();
+  final _actionsKey = GlobalKey();
   int? _lastRequestedWindowHeight;
   _PopupWindowStage _stage = _PopupWindowStage.compose;
   String? _activeTaskId;
@@ -690,7 +819,8 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
   @override
   void initState() {
     super.initState();
-    final initialFileName = (widget.launchData.filename ?? '').trim();
+    final initialFileName =
+        sanitizePopupFileName(widget.launchData.filename ?? '');
     final fallbackFileName = _extractFilenameFromUrl(widget.launchData.url);
 
     _urlController = TextEditingController(text: widget.launchData.url);
@@ -723,6 +853,51 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
         unawaited(_syncWindowHeightForCurrentLayout(force: true));
       });
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant PopupWindowPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final payloadChanged = oldWidget.launchData.url != widget.launchData.url ||
+        oldWidget.launchData.filename != widget.launchData.filename ||
+        oldWidget.launchData.savePath != widget.launchData.savePath ||
+        oldWidget.launchData.debugPreviewStage !=
+            widget.launchData.debugPreviewStage;
+
+    if (payloadChanged) {
+      _progressPollTimer?.cancel();
+      _progressPollTimer = null;
+      _progressPollInFlight = false;
+      _windowVisible = true;
+      _requestDetailsExpanded = false;
+      _isSubmitting = false;
+      _isTransferActionBusy = false;
+      _errorText = null;
+      _activeTaskId = null;
+      _taskSnapshot = null;
+      _stage = _PopupWindowStage.compose;
+
+      final initialFileName =
+          sanitizePopupFileName(widget.launchData.filename ?? '');
+      final fallbackFileName = _extractFilenameFromUrl(widget.launchData.url);
+      _isUpdatingFileNameProgrammatically = true;
+      _urlController.text = widget.launchData.url;
+      _fileNameController.text =
+          initialFileName.isNotEmpty ? initialFileName : fallbackFileName;
+      _savePathController.text = widget.launchData.savePath;
+      _isUpdatingFileNameProgrammatically = false;
+
+      _lastSuggestedFileName =
+          initialFileName.isNotEmpty ? initialFileName : fallbackFileName;
+      _parsedFileName =
+          initialFileName.isNotEmpty ? initialFileName : fallbackFileName;
+      _hasUserEditedFileName = initialFileName.isNotEmpty;
+      _applyDebugPreviewStateIfNeeded();
+      _scheduleCurrentLayoutHeightSync(force: true);
+    } else if ((oldWidget.textScaleFactor - widget.textScaleFactor).abs() >
+        0.01) {
+      _scheduleCurrentLayoutHeightSync(force: true);
+    }
   }
 
   void _applyDebugPreviewStateIfNeeded() {
@@ -871,6 +1046,7 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
   @override
   void dispose() {
     _progressPollTimer?.cancel();
+    _copiedPathResetTimer?.cancel();
     _urlController.removeListener(_onUrlChanged);
     _fileNameController.removeListener(_onFileNameChanged);
     _urlController.dispose();
@@ -879,70 +1055,58 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
     super.dispose();
   }
 
+  MiuixPopupColors get _miuix => MiuixPopupColors.of(context);
+  bool get _isTranslucent =>
+      widget.launchData.windowEffect?.isTransparentBackground == true;
+
   @override
   Widget build(BuildContext context) {
+    final miuix = _miuix;
     final windowEffect = widget.launchData.windowEffect;
-    final panelBackgroundColor = AppTheme.bgBase.withValues(
+    final panelBackgroundColor = miuix.surface.withValues(
       alpha: windowEffect?.panelBackgroundAlpha ?? 1.0,
     );
     final outerBackgroundColor = windowEffect?.isTransparentBackground == true
         ? Colors.transparent
         : panelBackgroundColor;
+    final stageAccent = switch (_stage) {
+      _PopupWindowStage.completed => miuix.success,
+      _PopupWindowStage.progress => _statusAccent(_taskSnapshot?.status),
+      _PopupWindowStage.compose => miuix.primary,
+    };
 
     return ColoredBox(
       color: outerBackgroundColor,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: panelBackgroundColor,
-          borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-          border: Border.all(
-            color: AppTheme.borderStrong.withValues(alpha: 0.94),
-            width: 1.15,
-          ),
-          boxShadow: AppTheme.shadowSm,
-        ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final compact = constraints.maxHeight < 360;
-              final horizontalPadding = (compact ? 14.0 : 16.0) * 2;
-              final verticalPadding =
-                  (compact ? 10.0 : 14.0) + (compact ? 10.0 : 12.0);
-              final contentHeight = math.max(
-                0.0,
-                constraints.maxHeight - verticalPadding,
-              );
-              final availableContentWidth =
-                  math.max(0.0, constraints.maxWidth - horizontalPadding);
-              final needsWidthFallback =
-                  availableContentWidth < _popupMinimumContentWidth;
-              final contentWidth = needsWidthFallback
-                  ? _popupMinimumContentWidth
-                  : availableContentWidth;
-              final content = SizedBox(
-                width: contentWidth,
-                height: contentHeight,
-                child: _buildWorkspacePanel(
-                  compact: compact || needsWidthFallback,
-                ),
-              );
-              return Padding(
-                padding: EdgeInsets.fromLTRB(
-                  compact ? 14 : 16,
-                  compact ? 10 : 14,
-                  compact ? 14 : 16,
-                  compact ? 10 : 12,
-                ),
-                child: needsWidthFallback
-                    ? SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        physics: const ClampingScrollPhysics(),
-                        child: content,
-                      )
-                    : content,
-              );
-            },
+      child: MiuixPopupGlassHost(
+        colors: miuix,
+        backgroundColor: panelBackgroundColor,
+        translucent: _isTranslucent,
+        expand: widget.enableNativeWindowSync,
+        accentColor: stageAccent,
+        child: MiuixGlassEntrance(
+          key: ValueKey(widget.launchData.windowTitle),
+          initialScale: 0.985,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: _popupHorizontalInset,
+              vertical: _popupVerticalInset,
+            ),
+            child: CallbackShortcuts(
+              bindings: {
+                const SingleActivator(LogicalKeyboardKey.escape): () {
+                  if (_requestDetailsExpanded) {
+                    setState(() => _requestDetailsExpanded = false);
+                    return;
+                  }
+                  if (!_isSubmitting) unawaited(_closeWindow());
+                },
+              },
+              child: Focus(
+                autofocus: _stage != _PopupWindowStage.compose,
+                skipTraversal: true,
+                child: _buildWorkspacePanel(),
+              ),
+            ),
           ),
         ),
       ),
@@ -967,18 +1131,33 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
     });
   }
 
-  Future<void> _syncWindowHeight({bool force = false}) async {
-    if (!mounted || !Platform.isWindows) {
+  int? _measureDesiredWindowHeight({double extraBodyHeight = 0}) {
+    final header = _headerKey.currentContext?.size?.height;
+    final body = _bodyKey.currentContext?.size?.height;
+    final actions = _actionsKey.currentContext?.size?.height;
+    if (header == null || body == null || actions == null) {
+      return null;
+    }
+    return (header +
+            body +
+            extraBodyHeight +
+            actions +
+            2 * _popupVerticalInset +
+            _popupSectionGap +
+            _popupActionsInset)
+        .ceil();
+  }
+
+  Future<void> _requestNativeWindowHeight(
+    int desiredHeight, {
+    bool force = false,
+  }) async {
+    if (!mounted || !Platform.isWindows || !widget.enableNativeWindowSync) {
       return;
     }
-
-    final desiredHeight = _targetWindowHeight();
-    if (!force &&
-        _lastRequestedWindowHeight != null &&
-        (_lastRequestedWindowHeight! - desiredHeight).abs() <= 1) {
+    if (!force && _lastRequestedWindowHeight == desiredHeight) {
       return;
     }
-
     _lastRequestedWindowHeight = desiredHeight;
     try {
       await _popupWindowChannel.invokeMethod<void>(
@@ -992,78 +1171,116 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
     }
   }
 
-  int _targetWindowHeight() {
-    final hasError = (_errorText?.trim().isNotEmpty ?? false);
-    return switch (_stage) {
-      _PopupWindowStage.compose => hasError
-          ? _popupComposeWindowHeightWithError
-          : _popupComposeWindowHeight,
-      _PopupWindowStage.progress => hasError
-          ? _popupProgressWindowHeightWithError
-          : _popupProgressWindowHeight,
-      _PopupWindowStage.completed => _popupCompletedWindowHeight,
-    };
+  Future<void> _syncWindowHeight({bool force = false}) async {
+    if (!mounted || !Platform.isWindows || !widget.enableNativeWindowSync) {
+      return;
+    }
+    final desiredHeight = _measureDesiredWindowHeight();
+    if (desiredHeight == null) {
+      return;
+    }
+    await _requestNativeWindowHeight(desiredHeight, force: force);
   }
 
-  Widget _buildWorkspacePanel({required bool compact}) {
-    final actionGap = _stage == _PopupWindowStage.progress
-        ? (compact ? 2.0 : 3.0)
-        : (compact ? 4.0 : 6.0);
-    final stageBody = Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        AnimatedSwitcher(
-          duration: const Duration(milliseconds: 180),
-          switchInCurve: Curves.easeOutCubic,
-          switchOutCurve: Curves.easeInCubic,
-          child: KeyedSubtree(
-            key: ValueKey(_stage),
-            child: switch (_stage) {
-              _PopupWindowStage.compose =>
-                _buildComposeStageBody(compact: compact),
-              _PopupWindowStage.progress =>
-                _buildProgressStageBody(compact: compact),
-              _PopupWindowStage.completed =>
-                _buildCompletedStageBody(compact: compact),
-            },
+  void _toggleRequestDetails() {
+    setState(() {
+      _requestDetailsExpanded = !_requestDetailsExpanded;
+    });
+  }
+
+  Widget _buildWorkspacePanel() {
+    return NotificationListener<SizeChangedLayoutNotification>(
+      onNotification: (_) {
+        _scheduleCurrentLayoutHeightSync();
+        return false;
+      },
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizeChangedLayoutNotifier(
+            key: _headerKey,
+            child: _buildWorkspaceSummary(),
           ),
-        ),
-        if (_errorText != null) ...[
-          SizedBox(height: compact ? 8 : 10),
-          _buildErrorBanner(_errorText!),
-        ],
-      ],
-    );
-    return Column(
-      mainAxisSize: MainAxisSize.max,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _buildWorkspaceSummary(compact: compact),
-        SizedBox(height: compact ? 6 : 8),
-        Expanded(
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              return SingleChildScrollView(
+          const SizedBox(height: _popupSectionGap),
+          Flexible(
+            fit: FlexFit.loose,
+            child: ScrollConfiguration(
+              behavior: ScrollConfiguration.of(context).copyWith(
+                scrollbars: false,
+              ),
+              child: SingleChildScrollView(
                 physics: const ClampingScrollPhysics(),
-                child: SizedBox(
-                  width: constraints.maxWidth,
-                  child: stageBody,
+                child: SizeChangedLayoutNotifier(
+                  key: _bodyKey,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    MiuixStageSwitcher(
+                      child: KeyedSubtree(
+                        key: ValueKey(_stage),
+                        child: switch (_stage) {
+                          _PopupWindowStage.compose => _buildComposeStageBody(),
+                          _PopupWindowStage.progress =>
+                            _buildProgressStageBody(),
+                          _PopupWindowStage.completed =>
+                            _buildCompletedStageBody(),
+                        },
+                      ),
+                    ),
+                    if (_errorText case final error?) ...[
+                      const SizedBox(height: _popupSectionGap),
+                      TweenAnimationBuilder<double>(
+                        key: ValueKey(error),
+                        tween: Tween<double>(begin: 0.0, end: 1.0),
+                        duration: MiuixPopupMetrics.fastMotion,
+                        curve: Curves.easeOutCubic,
+                        builder: (context, t, child) => Opacity(
+                          opacity: t.clamp(0.0, 1.0),
+                          child: Transform.translate(
+                            offset: Offset(0, (1 - t) * -6),
+                            child: child,
+                          ),
+                        ),
+                        child: _buildErrorBanner(error),
+                      ),
+                    ],
+                    ],
+                  ),
                 ),
-              );
-            },
+              ),
+            ),
           ),
-        ),
-        SizedBox(height: actionGap),
-        _buildActionBar(),
-      ],
+          const SizedBox(height: _popupActionsInset),
+          SizeChangedLayoutNotifier(
+            key: _actionsKey,
+            child: MiuixStageSwitcher(
+              duration: MiuixPopupMetrics.standardMotion,
+              slideOffsetY: 0.06,
+              child: KeyedSubtree(
+                key: ValueKey('actions-${_stage.name}'),
+                child: _buildActionBar(),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
-  Widget _buildWorkspaceSummary({required bool compact}) {
-    final pillText = _summaryPillLabel();
-    final pillAccent = _summaryPillAccent();
+  Widget _buildWorkspaceSummary() {
+    final miuix = _miuix;
+    final subtitle = _summarySubtitle();
+    final isCompleted = _stage == _PopupWindowStage.completed;
+    final isProgress = _stage == _PopupWindowStage.progress;
+    final statusAccent = _statusAccent(_taskSnapshot?.status);
+    final sizeHint = widget.launchData.expectedSizeHint != null &&
+            widget.launchData.expectedSizeHint! > 0
+        ? _formatBytes(widget.launchData.expectedSizeHint!)
+        : '';
+
     return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
       children: [
         Expanded(
           child: MouseRegion(
@@ -1071,6 +1288,7 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
             child: Listener(
               behavior: HitTestBehavior.opaque,
               onPointerDown: (event) {
+                if (event.buttons != kPrimaryButton) return;
                 _logToMain(
                   'debug',
                   'Workspace pointer down x=${event.position.dx.toStringAsFixed(1)} y=${event.position.dy.toStringAsFixed(1)}',
@@ -1079,45 +1297,145 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
               },
               child: Row(
                 children: [
-                  SizedBox(
-                    width: compact ? 36 : 40,
-                    height: compact ? 36 : 40,
+                  AnimatedContainer(
+                    duration: MiuixPopupMetrics.standardMotion,
+                    curve: Curves.easeOutCubic,
+                    width: 44,
+                    height: 44,
+                    decoration: ShapeDecoration(
+                      color: isCompleted
+                          ? miuix.successContainer
+                          : miuix.cardFill(translucent: _isTranslucent),
+                      shape: miuixSquircleBorder(
+                        14,
+                        side: BorderSide(
+                          color: isCompleted
+                              ? miuix.success.withValues(alpha: 0.35)
+                              : (isProgress
+                                  ? statusAccent.withValues(alpha: 0.32)
+                                  : miuix.rimStroke(
+                                      translucent: _isTranslucent,
+                                    )),
+                        ),
+                      ),
+                    ),
+                    alignment: Alignment.center,
                     child: IgnorePointer(
-                      child: FileIconWidget(
-                        fileName: _effectivePreviewFileName(),
-                        size: compact ? 36 : 40,
+                      child: AnimatedSwitcher(
+                        duration: MiuixPopupMetrics.standardMotion,
+                        switchInCurve: Curves.easeOutBack,
+                        switchOutCurve: Curves.easeInCubic,
+                        transitionBuilder: (child, animation) => FadeTransition(
+                          opacity: animation,
+                          child: ScaleTransition(
+                            scale: Tween<double>(begin: 0.72, end: 1.0)
+                                .animate(animation),
+                            child: child,
+                          ),
+                        ),
+                        child: isCompleted
+                            ? Icon(
+                                CustomIcons.FluentIcons.checkmark_circle_20,
+                                key: const ValueKey('badge-completed'),
+                                size: 24,
+                                color: miuix.success,
+                              )
+                            : FileIconWidget(
+                                key: ValueKey(
+                                  'badge-${_effectivePreviewFileName()}',
+                                ),
+                                fileName: _effectivePreviewFileName(),
+                                size: 24,
+                              ),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 12),
                   Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          _summaryTitle(),
-                          style: FluentTheme.of(context)
-                              .typography
-                              .bodyStrong
-                              ?.copyWith(
-                                color: AppTheme.textPrimary,
-                                fontSize: compact ? 13.5 : 14,
+                    child: AnimatedSwitcher(
+                      duration: MiuixPopupMetrics.fastMotion,
+                      switchInCurve: Curves.easeOutCubic,
+                      switchOutCurve: Curves.easeInCubic,
+                      layoutBuilder: (current, previous) => Stack(
+                        alignment: Alignment.centerLeft,
+                        children: [
+                          ...previous,
+                          if (current != null) current,
+                        ],
+                      ),
+                      child: Column(
+                        key: ValueKey('header-${_stage.name}'),
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  _summaryTitle(),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: FluentTheme.of(context)
+                                      .typography
+                                      .bodyStrong
+                                      ?.copyWith(
+                                        color: miuix.onSurface,
+                                        fontSize: 18,
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: -0.2,
+                                        height: 1.2,
+                                      ),
+                                ),
                               ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          _summarySubtitle(),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: FluentTheme.of(context)
-                              .typography
-                              .caption
-                              ?.copyWith(
-                                color: AppTheme.textTertiary,
-                                fontSize: 11,
-                              ),
-                        ),
-                      ],
+                              if (_stage == _PopupWindowStage.compose &&
+                                  sizeHint.isNotEmpty) ...[
+                                const SizedBox(width: 8),
+                                MiuixPopupTag(
+                                  text: sizeHint,
+                                  backgroundColor: miuix.tertiaryContainer,
+                                  foregroundColor: miuix.onTertiaryContainer,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 3,
+                                  ),
+                                ),
+                              ] else if (isCompleted) ...[
+                                const SizedBox(width: 8),
+                                MiuixPopupTag(
+                                  text: _formatBytes(
+                                    _taskSnapshot?.totalSize ?? 0,
+                                  ),
+                                  backgroundColor: miuix.successContainer,
+                                  foregroundColor: miuix.success,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 3,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 3),
+                          Tooltip(
+                            message: _stage == _PopupWindowStage.compose
+                                ? ''
+                                : subtitle,
+                            child: Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FluentTheme.of(context)
+                                  .typography
+                                  .caption
+                                  ?.copyWith(
+                                    color: miuix.onSurfaceVariantSummary,
+                                    fontSize: 12,
+                                    height: 1.25,
+                                  ),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ],
@@ -1126,21 +1444,20 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
           ),
         ),
         const SizedBox(width: 10),
-        _buildPillLabel(
-          pillText,
-          accentColor: pillAccent,
-        ),
-        const SizedBox(width: 8),
         _WindowFrameButton(
           debugLabel: 'minimize',
+          tooltip: _isChinese ? '最小化' : 'Minimize',
           icon: CustomIcons.FluentIcons.subtract_24,
+          colors: miuix,
           onPointerDownLog: (message) => _logToMain('debug', message),
           onPressed: _isSubmitting ? null : _minimizeWindow,
         ),
-        const SizedBox(width: 4),
+        const SizedBox(width: 6),
         _WindowFrameButton(
           debugLabel: 'close',
+          tooltip: t.popupDownloadActionClose,
           icon: CustomIcons.FluentIcons.dismiss_24,
+          colors: miuix,
           isDestructive: true,
           onPointerDownLog: (message) => _logToMain('debug', message),
           onPressed: _isSubmitting ? null : _closeWindow,
@@ -1149,216 +1466,551 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
     );
   }
 
-  Widget _buildPillLabel(
+  Widget _buildMiuixPill(
     String text, {
-    Color? accentColor,
+    required Color backgroundColor,
+    required Color foregroundColor,
   }) {
-    final color = accentColor ?? AppTheme.textPrimary;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: accentColor == null ? 0.12 : 0.14),
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-        border: Border.all(
-          color: color.withValues(alpha: accentColor == null ? 0.22 : 0.34),
+    return MiuixPopupTag(
+        text: text,
+        backgroundColor: backgroundColor,
+        foregroundColor: foregroundColor);
+  }
+
+  Widget _buildComposeStageBody() {
+    final miuix = _miuix;
+    final extension = _currentExtensionLabel();
+    final filename = MiuixPopupTextField(
+      controller: _fileNameController,
+      label: t.popupDownloadFileNameLabel,
+      placeholder: t.popupDownloadFileNamePlaceholder,
+      leadingIcon: CustomIcons.FluentIcons.document_20,
+      colors: miuix,
+      autofocus: widget.launchData.url.trim().isNotEmpty,
+      onSubmitted: _handleSubmit,
+      trailing: extension == '--'
+          ? null
+          : ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 64),
+              child: _buildMiuixPill(
+                extension,
+                backgroundColor: miuix.tertiaryContainer,
+                foregroundColor: miuix.onTertiaryContainer,
+              ),
+            ),
+    );
+    final destination = MiuixPopupTextField(
+      controller: _savePathController,
+      label: t.popupDownloadSavePathLabel,
+      placeholder: t.popupDownloadSavePathPlaceholder,
+      leadingIcon: CustomIcons.FluentIcons.folder_20,
+      colors: miuix,
+      onSubmitted: _handleSubmit,
+      trailing: MiuixSpringPress(
+        enabled: !_isSubmitting,
+        pressedScale: 0.92,
+        child: Tooltip(
+          message: t.settingsBrowseButton,
+          child: SizedBox.square(
+            dimension: 34,
+            child: IconButton(
+              icon: Icon(CustomIcons.FluentIcons.folder_open_20, size: 16),
+              style: miuixPopupButtonStyle(miuix, iconOnly: true),
+              onPressed: _isSubmitting ? null : _pickFolder,
+            ),
+          ),
         ),
       ),
-      child: Text(
-        text,
-        style: FluentTheme.of(context).typography.caption?.copyWith(
-              color: color,
-              fontSize: 11,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 0.3,
+    );
+    final formCard = MiuixPopupCard(
+      colors: miuix,
+      translucent: _isTranslucent,
+      padding: const EdgeInsets.all(12),
+      child: Column(children: [
+        MiuixPopupTextField(
+          controller: _urlController,
+          label: t.popupDownloadLinkLabel,
+          placeholder: t.popupDownloadLinkPlaceholder,
+          leadingIcon: CustomIcons.FluentIcons.link_20,
+          colors: miuix,
+          autofocus: widget.launchData.url.trim().isEmpty,
+          onSubmitted: _handleSubmit,
+        ),
+        const SizedBox(height: MiuixPopupMetrics.fieldGap),
+        LayoutBuilder(builder: (context, constraints) {
+          final halves = constraints.maxWidth >= 480 * widget.textScaleFactor;
+          final width = halves
+              ? (constraints.maxWidth - MiuixPopupMetrics.fieldGap) / 2
+              : constraints.maxWidth;
+          return Wrap(
+              spacing: MiuixPopupMetrics.fieldGap,
+              runSpacing: MiuixPopupMetrics.fieldGap,
+              children: [
+                SizedBox(width: width, child: filename),
+                SizedBox(width: width, child: destination),
+              ]);
+        }),
+      ]),
+    );
+
+    final hasCookie = widget.launchData.cookies?.trim().isNotEmpty == true;
+    final hasReferer = widget.launchData.referer?.trim().isNotEmpty == true;
+    final hasUserAgent = widget.launchData.userAgent?.trim().isNotEmpty == true;
+    final host = _currentHostLabel();
+    final headers = widget.launchData.headers?.length ?? 0;
+    final hasDetails =
+        host.isNotEmpty || headers > 0 || hasCookie || hasReferer || hasUserAgent;
+    final hasBadges = hasCookie || headers > 0 || hasReferer || hasUserAgent;
+
+    if (!hasDetails) {
+      return formCard;
+    }
+
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            formCard,
+            _buildRequestDetailsTrigger(
+              host: host,
+              hasCookie: hasCookie,
+              headers: headers,
+              hasReferer: hasReferer,
+              hasUserAgent: hasUserAgent,
             ),
+          ],
+        ),
+        if (hasBadges) ...[
+          Positioned(
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 34,
+            child: IgnorePointer(
+              ignoring: !_requestDetailsExpanded,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => setState(() => _requestDetailsExpanded = false),
+                child: AnimatedOpacity(
+                  opacity: _requestDetailsExpanded ? 1.0 : 0.0,
+                  duration: MiuixPopupMetrics.fastMotion,
+                  curve: Curves.easeOutCubic,
+                  child: DecoratedBox(
+                    decoration: ShapeDecoration(
+                      color: Colors.black.withValues(
+                        alpha: miuix.isDark ? 0.34 : 0.10,
+                      ),
+                      shape: miuixSquircleBorder(MiuixPopupMetrics.cardRadius),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            left: 6,
+            right: 6,
+            bottom: 38,
+            child: IgnorePointer(
+              ignoring: !_requestDetailsExpanded,
+              child: ExcludeFocus(
+                excluding: !_requestDetailsExpanded,
+                child: AnimatedOpacity(
+                  opacity: _requestDetailsExpanded ? 1.0 : 0.0,
+                  duration: MiuixPopupMetrics.fastMotion,
+                  curve: Curves.easeOutCubic,
+                  child: AnimatedSlide(
+                    offset: _requestDetailsExpanded
+                        ? Offset.zero
+                        : const Offset(0, 0.08),
+                    duration: MiuixPopupMetrics.standardMotion,
+                    curve: Curves.easeOutCubic,
+                    child: AnimatedScale(
+                      scale: _requestDetailsExpanded ? 1.0 : 0.95,
+                      alignment: Alignment.bottomCenter,
+                      duration: MiuixPopupMetrics.standardMotion,
+                      curve: Curves.easeOutCubic,
+                      child: _buildRequestDetailsPopover(
+                        host: host,
+                        hasCookie: hasCookie,
+                        headers: headers,
+                        hasReferer: hasReferer,
+                        hasUserAgent: hasUserAgent,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildRequestDetailsTrigger({
+    required String host,
+    required bool hasCookie,
+    required int headers,
+    required bool hasReferer,
+    required bool hasUserAgent,
+  }) {
+    final miuix = _miuix;
+    final hasBadges = hasCookie || headers > 0 || hasReferer || hasUserAgent;
+    final badgeCount = (hasCookie ? 1 : 0) +
+        (headers > 0 ? 1 : 0) +
+        (hasReferer ? 1 : 0) +
+        (hasUserAgent ? 1 : 0);
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: MiuixSpringPress(
+        enabled: hasBadges,
+        pressedScale: 0.985,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: hasBadges ? _toggleRequestDetails : null,
+          child: MouseRegion(
+            cursor: hasBadges
+                ? SystemMouseCursors.click
+                : SystemMouseCursors.basic,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+              child: Row(
+                children: [
+                  Icon(
+                    CustomIcons.FluentIcons.globe_20,
+                    size: 13.5,
+                    color: _requestDetailsExpanded
+                        ? (miuix.isDark
+                            ? miuix.onTertiaryContainer
+                            : miuix.primary)
+                        : miuix.onSurfaceVariantSummary,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    t.popupDownloadRequestDetails,
+                    style: TextStyle(
+                      color: _requestDetailsExpanded
+                          ? miuix.onSurface
+                          : miuix.onSurfaceVariantSummary,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  if (host.isNotEmpty) ...[
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Tooltip(
+                        message: host,
+                        child: Text(
+                          host,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.end,
+                          style: TextStyle(
+                            color: miuix.onSurfaceSecondary,
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ] else
+                    const Spacer(),
+                  if (hasBadges) ...[
+                    const SizedBox(width: 6),
+                    MiuixPopupTag(
+                      text: _isChinese ? '$badgeCount 项' : '$badgeCount',
+                      backgroundColor: _requestDetailsExpanded
+                          ? miuix.tertiaryContainer
+                          : miuix.secondaryContainer,
+                      foregroundColor: _requestDetailsExpanded
+                          ? miuix.onTertiaryContainer
+                          : miuix.onSurfaceVariantSummary,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    AnimatedRotation(
+                      turns: _requestDetailsExpanded ? 0.5 : 0.0,
+                      duration: MiuixPopupMetrics.standardMotion,
+                      curve: Curves.easeOutCubic,
+                      child: Icon(
+                        CustomIcons.FluentIcons.chevron_down_20,
+                        size: 13.5,
+                        color: miuix.onSurfaceVariantSummary,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
 
-  Widget _buildComposeStageBody({required bool compact}) {
-    return IntrinsicHeight(
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Expanded(
-            child: _buildEditorSection(compact: compact),
-          ),
-          const SizedBox(width: 14),
-          Container(
-            width: 1,
-            color: AppTheme.borderSubtle.withValues(alpha: 0.72),
-          ),
-          const SizedBox(width: 14),
-          SizedBox(
-            width: compact ? 196 : 212,
-            child: _buildContextSection(compact: compact),
+  Widget _buildRequestDetailsPopover({
+    required String host,
+    required bool hasCookie,
+    required int headers,
+    required bool hasReferer,
+    required bool hasUserAgent,
+  }) {
+    final miuix = _miuix;
+    final referer = widget.launchData.referer?.trim() ?? '';
+    return DecoratedBox(
+      decoration: ShapeDecoration(
+        shape: miuixSquircleBorder(15),
+        shadows: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: miuix.isDark ? 0.48 : 0.16),
+            blurRadius: 24,
+            offset: const Offset(0, 8),
           ),
         ],
       ),
+      child: MiuixPopupCard(
+        colors: miuix,
+        translucent: false,
+        useGlassBackdrop: false,
+        fillColor: miuix.isDark
+            ? const Color(0xF21E242E)
+            : const Color(0xFAFFFFFF),
+        borderColor: miuix.isDark
+            ? Colors.white.withValues(alpha: 0.14)
+            : miuix.outline.withValues(alpha: 0.65),
+        radius: 15,
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                if (hasCookie) _buildRequestChip('Cookie'),
+                if (headers > 0)
+                  Tooltip(
+                    message: t.popupDownloadRequestHeaders,
+                    child: _buildRequestChip(
+                      _isChinese ? '$headers 个请求头' : 'Headers $headers',
+                    ),
+                  ),
+                if (hasReferer) _buildRequestChip('Referer'),
+                if (hasUserAgent) _buildRequestChip('User-Agent'),
+              ],
+            ),
+            if (referer.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Tooltip(
+                message: referer,
+                child: Text(
+                  referer,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: miuix.onSurfaceVariantSummary,
+                    fontSize: 11,
+                    height: 1.3,
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 
-  Widget _buildProgressStageBody({required bool compact}) {
+  Widget _buildRequestChip(String label) {
+    final miuix = _miuix;
+    return MiuixPopupTag(
+      text: label,
+      backgroundColor: miuix.secondaryContainer,
+      foregroundColor: miuix.onSecondaryVariant,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+    );
+  }
+
+  Widget _buildProgressStageBody() {
+    final miuix = _miuix;
     final snapshot = _taskSnapshot;
-    final progressValue = snapshot?.progress ?? 0;
+    final statusAccent = _statusAccent(snapshot?.status);
     final indeterminate = snapshot == null ||
         ((snapshot.isPending || snapshot.isDownloading) &&
             snapshot.totalSize <= 0 &&
             snapshot.progress <= 0);
-    final progressBorderColor = _statusAccent(snapshot?.status).withValues(
-      alpha: snapshot?.isFailed == true ? 0.28 : 0.14,
-    );
+    final heroHint = _progressHeroMessage();
+    final progressValue = snapshot?.progress ?? 0;
+    final percent = _formatPercent(progressValue);
+    final isDownloading = snapshot?.isDownloading == true;
 
-    return Container(
-      width: double.infinity,
-      padding: EdgeInsets.fromLTRB(
-        compact ? 10 : 12,
-        compact ? 9 : 10,
-        compact ? 10 : 12,
-        compact ? 6 : 7,
-      ),
-      decoration: BoxDecoration(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-        border: Border.all(
-          color: progressBorderColor,
-        ),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        MiuixPopupCard(
+          colors: miuix,
+          translucent: _isTranslucent,
+          padding: const EdgeInsets.fromLTRB(16, 15, 16, 14),
+          child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      snapshot?.fileName ?? _effectivePreviewFileName(),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: FluentTheme.of(context)
-                          .typography
-                          .bodyStrong
-                          ?.copyWith(
-                            color: AppTheme.textPrimary,
-                            fontSize: compact ? 13.5 : 14,
-                            fontWeight: FontWeight.w700,
-                          ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      _progressHeroMessage(),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style:
-                          FluentTheme.of(context).typography.caption?.copyWith(
-                                color: AppTheme.textSecondary,
-                                fontSize: 11,
-                                height: 1.3,
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            AnimatedContainer(
+                              duration: MiuixPopupMetrics.fastMotion,
+                              width: 8,
+                              height: 8,
+                              decoration: BoxDecoration(
+                                color: statusAccent,
+                                shape: BoxShape.circle,
+                                boxShadow: isDownloading
+                                    ? [
+                                        BoxShadow(
+                                          color: statusAccent.withValues(
+                                            alpha: 0.45,
+                                          ),
+                                          blurRadius: 6,
+                                          spreadRadius: 1,
+                                        ),
+                                      ]
+                                    : null,
                               ),
+                            ),
+                            const SizedBox(width: 8),
+                            Flexible(
+                              child: Text(
+                                isDownloading
+                                    ? t.popupDownloadMetricProgress
+                                    : _statusLabel(snapshot?.status),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: miuix.onSurface,
+                                  fontSize: 14,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        if (heroHint.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            heroHint,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: miuix.onSurfaceVariantSummary,
+                              fontSize: 11.5,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  if (!indeterminate) ...[
+                    const SizedBox(width: 12),
+                    TweenAnimationBuilder<double>(
+                      tween: Tween<double>(end: progressValue),
+                      duration: MiuixPopupMetrics.progressMotion,
+                      curve: Curves.easeOutCubic,
+                      builder: (context, animatedPercent, _) {
+                        return Text(
+                          _formatPercent(animatedPercent),
+                          style: TextStyle(
+                            color: isDownloading
+                                ? miuix.onSurface
+                                : statusAccent,
+                            fontWeight: FontWeight.w700,
+                            fontSize: 28,
+                            letterSpacing: -0.6,
+                            height: 1.05,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        );
+                      },
                     ),
                   ],
+                ],
+              ),
+              const SizedBox(height: 14),
+              Semantics(
+                label: t.popupDownloadMetricProgress,
+                value: indeterminate ? null : percent,
+                child: _buildPrimaryProgressBar(
+                  value: snapshot?.progressRatio ?? 0,
+                  indeterminate: indeterminate,
+                  accentColor: statusAccent,
+                  shimmer: isDownloading,
                 ),
               ),
-              const SizedBox(width: 12),
-              Text(
-                _formatPercent(progressValue),
-                style: FluentTheme.of(context).typography.titleLarge?.copyWith(
-                      color: _statusAccent(snapshot?.status),
-                      fontWeight: FontWeight.w700,
-                      fontSize: compact ? 22 : 26,
+              const SizedBox(height: 14),
+              ColoredBox(
+                color: miuix.dividerLine.withValues(
+                  alpha: miuix.isDark ? 0.65 : 0.75,
+                ),
+                child: const SizedBox(width: double.infinity, height: 1),
+              ),
+              const SizedBox(height: 12),
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final downloaded = _buildProgressMetricTile(
+                    label: t.popupDownloadMetricDownloaded,
+                    value: _downloadedSummary(),
+                    icon: CustomIcons.FluentIcons.arrow_download_20,
+                  );
+                  final speed = _buildProgressMetricTile(
+                    label: t.popupDownloadMetricSpeed,
+                    value: _formatSpeed(snapshot?.speed ?? 0),
+                    icon: CustomIcons.FluentIcons.top_speed_20,
+                    emphasize: isDownloading,
+                  );
+                  final eta = _buildProgressMetricTile(
+                    label: t.popupDownloadMetricEta,
+                    value: _formatRemainingSeconds(
+                      snapshot?.remainingSeconds ?? 0,
                     ),
+                    icon: CustomIcons.FluentIcons.clock_20,
+                  );
+                  final width = constraints.maxWidth;
+                  final singleRow = width >= 350 * widget.textScaleFactor;
+                  final metricWidth =
+                      singleRow ? (width - 20) / 4 : (width - 10) / 2;
+                  return Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    children: [
+                      SizedBox(
+                        width: singleRow ? metricWidth * 2 : width,
+                        child: downloaded,
+                      ),
+                      SizedBox(width: metricWidth, child: speed),
+                      SizedBox(width: metricWidth, child: eta),
+                    ],
+                  );
+                },
               ),
             ],
           ),
-          const SizedBox(height: 5),
-          _buildProgressOverviewRow(snapshot),
-          const SizedBox(height: 4),
-          _buildPrimaryProgressBar(
-            value: snapshot?.progressRatio ?? 0,
-            indeterminate: indeterminate,
-            accentColor: _statusAccent(snapshot?.status),
-          ),
-          const SizedBox(height: 5),
-          Row(
-            children: [
-              Expanded(
-                child: _buildProgressMetricTile(
-                  label: t.popupDownloadMetricDownloaded,
-                  value: _downloadedSummary(),
-                  icon: CustomIcons.FluentIcons.arrow_download_20,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: _buildProgressMetricTile(
-                  label: t.popupDownloadMetricSpeed,
-                  value: _formatSpeed(_taskSnapshot?.speed ?? 0),
-                  icon: CustomIcons.FluentIcons.top_speed_20,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: _buildProgressMetricTile(
-                  label: t.popupDownloadMetricEta,
-                  value: _formatRemainingSeconds(
-                    _taskSnapshot?.remainingSeconds ?? 0,
-                  ),
-                  icon: CustomIcons.FluentIcons.clock_20,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: _buildProgressMetricTile(
-                  label: t.popupDownloadMetricStatus,
-                  value: _statusLabel(snapshot?.status),
-                  accentColor: _statusAccent(snapshot?.status),
-                  icon: snapshot?.isPaused == true
-                      ? CustomIcons.FluentIcons.pause_20
-                      : snapshot?.isCompleted == true
-                          ? CustomIcons.FluentIcons.checkmark_circle_20
-                          : CustomIcons.FluentIcons.data_bar_vertical_20,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 5),
-          _buildProgressFooterStrip(snapshot),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildProgressOverviewRow(_PopupTaskSnapshot? snapshot) {
-    return Row(
-      children: [
-        Icon(
-          CustomIcons.FluentIcons.arrow_download_20,
-          size: 13,
-          color: _statusAccent(snapshot?.status),
         ),
-        const SizedBox(width: 6),
-        Text(
-          t.popupDownloadMetricProgress,
-          style: FluentTheme.of(context).typography.caption?.copyWith(
-                color: AppTheme.textSecondary,
-                fontSize: 10.5,
-                fontWeight: FontWeight.w600,
-              ),
-        ),
-        const Spacer(),
-        Text(
-          _downloadedSummary(),
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: FluentTheme.of(context).typography.caption?.copyWith(
-                color: AppTheme.textTertiary,
-                fontSize: 10.5,
-              ),
-        ),
+        const SizedBox(height: 10),
+        _buildProgressFooterStrip(snapshot),
       ],
     );
   }
@@ -1367,66 +2019,63 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
     required String label,
     required String value,
     required IconData icon,
-    Color? accentColor,
+    bool emphasize = false,
   }) {
-    final color = accentColor ?? AppTheme.textPrimary;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-      decoration: BoxDecoration(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-        border: Border.all(
-          color: AppTheme.borderSubtle.withValues(alpha: 0.54),
-        ),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(icon, size: 12, color: AppTheme.textTertiary),
-              const SizedBox(width: 5),
-              Expanded(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: FluentTheme.of(context).typography.caption?.copyWith(
-                        color: AppTheme.textTertiary,
-                        fontSize: 10,
-                      ),
-                ),
+    final miuix = _miuix;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
+          children: [
+            Icon(
+              icon,
+              size: 12,
+              color: emphasize
+                  ? (miuix.isDark ? miuix.onTertiaryContainer : miuix.primary)
+                  : miuix.onSurfaceVariantSummary,
+            ),
+            const SizedBox(width: 4),
+            Expanded(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: FluentTheme.of(context).typography.caption?.copyWith(
+                      color: miuix.onSurfaceVariantSummary,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                    ),
               ),
-            ],
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          value,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: FluentTheme.of(context).typography.body?.copyWith(
+            color: emphasize
+                ? (miuix.isDark ? miuix.onTertiaryContainer : miuix.primary)
+                : miuix.onSurface,
+            fontSize: 13.5,
+            fontWeight: FontWeight.w700,
+            fontFeatures: const [FontFeature.tabularFigures()],
           ),
-          const SizedBox(height: 1),
-          Text(
-            value,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: FluentTheme.of(context).typography.body?.copyWith(
-                  color: color,
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w700,
-                ),
-          ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 
   Widget _buildProgressFooterStrip(_PopupTaskSnapshot? snapshot) {
+    final miuix = _miuix;
     final previewSegments = _segmentPreviewData(snapshot);
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-      decoration: BoxDecoration(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-        border: Border.all(
-          color: AppTheme.borderSubtle.withValues(alpha: 0.46),
-        ),
-      ),
+    return MiuixPopupCard(
+      colors: miuix,
+      translucent: _isTranslucent,
+      radius: 15,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1434,43 +2083,34 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
           Row(
             children: [
               Icon(
-                CustomIcons.FluentIcons.globe_20,
-                size: 12,
-                color: AppTheme.textTertiary,
+                CustomIcons.FluentIcons.data_bar_vertical_20,
+                size: 14,
+                color: miuix.onSurfaceVariantSummary,
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 7),
               Expanded(
                 child: Text(
-                  '${_currentHostLabel()}  •  ${_currentFolderLabel()}',
+                  t.popupDownloadProgressSegmentTitle,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: FluentTheme.of(context).typography.caption?.copyWith(
-                        color: AppTheme.textSecondary,
-                        fontSize: 10.5,
-                      ),
+                  style: TextStyle(
+                    color: miuix.onSurfaceSecondary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    CustomIcons.FluentIcons.data_bar_vertical_20,
-                    size: 12,
-                    color: AppTheme.textTertiary,
-                  ),
-                  const SizedBox(width: 4),
-                  Text(
+              const SizedBox(width: 8),
+              MiuixPopupTag(
+                text:
                     '${previewSegments.length} ${t.popupDownloadMetricSegments}',
-                    style: FluentTheme.of(context).typography.caption?.copyWith(
-                          color: AppTheme.textTertiary,
-                          fontSize: 10.5,
-                        ),
-                  ),
-                ],
+                backgroundColor: miuix.secondaryContainer,
+                foregroundColor: miuix.onSurfaceVariantSummary,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
               ),
             ],
           ),
-          const SizedBox(height: 4),
+          const SizedBox(height: 9),
           _buildSegmentPreviewStrip(previewSegments),
         ],
       ),
@@ -1494,569 +2134,228 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
   }
 
   Widget _buildSegmentPreviewStrip(List<_PopupSegmentSnapshot> segments) {
-    final visibleSegments = segments;
-    if (visibleSegments.isEmpty) {
+    if (segments.isEmpty) {
       return const SizedBox.shrink();
     }
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(AppTheme.radiusRound),
-      child: Container(
-        height: 8,
-        decoration: BoxDecoration(
-          color: AppTheme.bgLayer2.withValues(alpha: 0.36),
-          borderRadius: BorderRadius.circular(AppTheme.radiusRound),
-        ),
-        child: Row(
-          children: [
-            for (var i = 0; i < visibleSegments.length; i++)
-              Expanded(
-                flex: math.max(1, (visibleSegments[i].size / 1024).round()),
-                child: _buildSegmentPreviewBar(
-                  visibleSegments[i],
-                  showSeparator: i < visibleSegments.length - 1,
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSegmentPreviewBar(
-    _PopupSegmentSnapshot segment, {
-    required bool showSeparator,
-  }) {
-    final statusColor = _statusAccent(segment.status);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        border: showSeparator
-            ? Border(
-                right: BorderSide(
-                  color: AppTheme.bgBase.withValues(alpha: 0.72),
-                  width: 1,
-                ),
-              )
-            : null,
-      ),
-      child: Stack(
+    return SizedBox(
+      height: 7,
+      child: Row(
         children: [
-          Positioned.fill(
-            child: ColoredBox(
-              color: AppTheme.borderSubtle.withValues(alpha: 0.36),
+          for (var i = 0; i < segments.length; i++) ...[
+            if (i > 0) const SizedBox(width: 3),
+            Expanded(
+              flex: math.max(1, (segments[i].size / 1024).round()),
+              child: _buildSegmentPreviewBar(segments[i]),
             ),
-          ),
-          FractionallySizedBox(
-            alignment: Alignment.centerLeft,
-            widthFactor: segment.progress.clamp(0, 1).toDouble(),
-            heightFactor: 1,
-            child: ColoredBox(
-              color: statusColor,
-            ),
-          ),
+          ],
         ],
       ),
     );
   }
 
-  Widget _buildCompletedStageBody({required bool compact}) {
-    return _buildCompletedHeroCard(compact: compact);
+  Widget _buildSegmentPreviewBar(_PopupSegmentSnapshot segment) {
+    final miuix = _miuix;
+    final statusColor = _statusAccent(segment.status);
+    final clamped = segment.progress.clamp(0.0, 1.0).toDouble();
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(999),
+      child: TweenAnimationBuilder<double>(
+        tween: Tween<double>(end: clamped),
+        duration: MiuixPopupMetrics.progressMotion,
+        curve: Curves.easeOutCubic,
+        builder: (context, animatedProgress, _) {
+          return Stack(
+            children: [
+              Positioned.fill(
+                child: ColoredBox(color: miuix.secondaryContainer),
+              ),
+              FractionallySizedBox(
+                alignment: Alignment.centerLeft,
+                widthFactor: animatedProgress,
+                heightFactor: 1,
+                child: AnimatedContainer(
+                  duration: MiuixPopupMetrics.fastMotion,
+                  decoration: BoxDecoration(
+                    color: statusColor,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+            ],
+          );
+        },
+      ),
+    );
   }
 
-  Widget _buildCompletedHeroCard({required bool compact}) {
-    final metricsSpacing = compact ? 4.0 : 6.0;
-    return Container(
-      width: double.infinity,
-      padding: EdgeInsets.all(compact ? 6 : 10),
-      decoration: BoxDecoration(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-        border: Border.all(
-          color: AppTheme.borderSubtle.withValues(alpha: 0.82),
-        ),
-      ),
+  Widget _buildCompletedStageBody() {
+    final miuix = _miuix;
+    final extension = _currentExtensionLabel();
+    final fileName = _effectivePreviewFileName();
+    return MiuixPopupCard(
+      colors: miuix,
+      translucent: _isTranslucent,
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Wrap(
-            spacing: metricsSpacing,
-            runSpacing: metricsSpacing,
+          Row(
             children: [
-              _buildHeroMetricChip(
-                label: t.popupDownloadMetricProgress,
-                value: _formatPercent(_taskSnapshot?.progress ?? 100),
-                icon: CustomIcons.FluentIcons.chart,
-                accentColor: AppTheme.statusSuccess,
-                compact: compact,
+              DecoratedBox(
+                decoration: ShapeDecoration(
+                  color: miuix.secondaryContainer,
+                  shape: miuixSquircleBorder(12),
+                ),
+                child: SizedBox.square(
+                  dimension: 40,
+                  child: Center(
+                    child: FileIconWidget(fileName: fileName, size: 22),
+                  ),
+                ),
               ),
-              _buildHeroMetricChip(
-                label: t.popupDownloadMetricTotalSize,
-                value: _formatBytes(_taskSnapshot?.totalSize ?? 0),
-                icon: CustomIcons.FluentIcons.arrow_download_20,
-                accentColor: AppTheme.statusSuccess,
-                compact: compact,
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Tooltip(
+                      message: fileName,
+                      child: Text(
+                        fileName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FluentTheme.of(context)
+                            .typography
+                            .bodyStrong
+                            ?.copyWith(
+                              color: miuix.onSurface,
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Row(
+                      children: [
+                        MiuixPopupTag(
+                          text: t.popupDownloadStatusCompleted,
+                          backgroundColor: miuix.successContainer,
+                          foregroundColor: miuix.success,
+                          dotColor: miuix.success,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2.5,
+                          ),
+                        ),
+                        if (extension != '--') ...[
+                          const SizedBox(width: 6),
+                          MiuixPopupTag(
+                            text: extension,
+                            backgroundColor: miuix.secondaryContainer,
+                            foregroundColor: miuix.onSecondaryVariant,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 7,
+                              vertical: 2.5,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
-          SizedBox(height: compact ? 4 : 6),
-          _buildContextMetricRow(
-            label: t.popupDownloadFileNameLabel,
-            value: _effectivePreviewFileName(),
-            icon: CustomIcons.FluentIcons.document_20,
-            compact: compact,
+          const SizedBox(height: 12),
+          ColoredBox(
+            color: miuix.dividerLine.withValues(
+              alpha: miuix.isDark ? 0.65 : 0.75,
+            ),
+            child: const SizedBox(width: double.infinity, height: 1),
           ),
-          SizedBox(height: compact ? 3 : 4),
-          _buildContextMetricRow(
+          _buildGroupedDetailRow(
+            icon: CustomIcons.FluentIcons.folder_open_20,
             label: t.popupDownloadMetricSaveTo,
             value: _currentSavePathLabel(),
-            icon: CustomIcons.FluentIcons.folder_open_20,
-            compact: compact,
+          ),
+          ColoredBox(
+            color: miuix.dividerLine.withValues(
+              alpha: miuix.isDark ? 0.45 : 0.55,
+            ),
+            child: const SizedBox(width: double.infinity, height: 1),
+          ),
+          _buildGroupedDetailRow(
+            icon: CustomIcons.FluentIcons.data_bar_vertical_20,
+            label: t.popupDownloadMetricTotalSize,
+            value: _formatBytes(_taskSnapshot?.totalSize ?? 0),
           ),
         ],
       ),
     );
   }
 
+  Widget _buildGroupedDetailRow({
+    required IconData icon,
+    required String label,
+    required String value,
+  }) {
+    final miuix = _miuix;
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 38),
+      child: Row(
+        children: [
+          Icon(icon, size: 14, color: miuix.onSurfaceVariantActions),
+          const SizedBox(width: 8),
+          Text(
+            label,
+            style: FluentTheme.of(context).typography.caption?.copyWith(
+                  color: miuix.onSurfaceVariantSummary,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Tooltip(
+              message: value,
+              child: Text(
+                value,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.end,
+                style: FluentTheme.of(context).typography.body?.copyWith(
+                      color: miuix.onSurface,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Miuix rounded-capsule progress bar with smooth tweening and shimmer.
   Widget _buildPrimaryProgressBar({
     required double value,
     bool indeterminate = false,
     Color? accentColor,
+    bool shimmer = false,
   }) {
-    final color = accentColor ?? AppTheme.accentPrimary;
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(AppTheme.radiusRound),
-      child: SizedBox(
-        height: 10,
-        child: Stack(
-          children: [
-            Container(
-              decoration: BoxDecoration(
-                color: AppTheme.bgLayer2.withValues(alpha: 0.32),
-                borderRadius: BorderRadius.circular(AppTheme.radiusRound),
-              ),
-            ),
-            if (indeterminate)
-              ProgressBar(
-                strokeWidth: 10,
-                activeColor: color,
-              )
-            else
-              Positioned.fill(
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: FractionallySizedBox(
-                    alignment: Alignment.centerLeft,
-                    widthFactor: value.clamp(0, 1).toDouble(),
-                    heightFactor: 1,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [
-                            color,
-                            color.withValues(alpha: 0.72),
-                          ],
-                        ),
-                        borderRadius:
-                            BorderRadius.circular(AppTheme.radiusRound),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildHeroMetricChip({
-    required String label,
-    required String value,
-    required IconData icon,
-    Color? accentColor,
-    bool compact = false,
-  }) {
-    final color = accentColor ?? AppTheme.accentLight;
-    return Container(
-      padding: EdgeInsets.symmetric(
-        horizontal: compact ? 8 : 9,
-        vertical: compact ? 4 : 6,
-      ),
-      decoration: BoxDecoration(
-        color: AppTheme.bgLayer2.withValues(alpha: 0.80),
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-        border: Border.all(
-          color: color.withValues(alpha: 0.20),
-        ),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, size: compact ? 12 : 14, color: color),
-          SizedBox(width: compact ? 6 : 7),
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                label,
-                style: FluentTheme.of(context).typography.caption?.copyWith(
-                      color: AppTheme.textTertiary,
-                      fontSize: compact ? 9.5 : 10,
-                    ),
-              ),
-              SizedBox(height: compact ? 0 : 1),
-              Text(
-                value,
-                style: FluentTheme.of(context).typography.body?.copyWith(
-                      color: AppTheme.textPrimary,
-                      fontSize: compact ? 10.5 : 11,
-                      fontWeight: FontWeight.w700,
-                    ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildEditorSection({required bool compact}) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _buildFieldBlock(
-          label: t.popupDownloadLinkLabel,
-          child: _buildTextField(
-            controller: _urlController,
-            placeholder: t.popupDownloadLinkPlaceholder,
-            autofocus: widget.launchData.url.trim().isEmpty,
-          ),
-        ),
-        SizedBox(height: compact ? 10 : 12),
-        _buildFieldBlock(
-          label: t.popupDownloadFileNameLabel,
-          child: Row(
-            children: [
-              Expanded(
-                child: _buildTextField(
-                  controller: _fileNameController,
-                  placeholder: t.popupDownloadFileNamePlaceholder,
-                  autofocus: widget.launchData.url.trim().isNotEmpty,
-                ),
-              ),
-              const SizedBox(width: 10),
-              SizedBox(
-                width: 96,
-                child: _buildCompactMetric(
-                  title: 'Type',
-                  value: _currentExtensionLabel(),
-                ),
-              ),
-            ],
-          ),
-        ),
-        SizedBox(height: compact ? 10 : 12),
-        _buildFieldBlock(
-          label: t.popupDownloadSavePathLabel,
-          child: _buildSavePathField(),
-        ),
-        SizedBox(height: compact ? 8 : 10),
-        Text(
-          t.popupDownloadFeatureHint,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: FluentTheme.of(context).typography.caption?.copyWith(
-                color: AppTheme.textTertiary,
-                fontSize: 11,
-              ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildContextSection({required bool compact}) {
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _buildContextMetricRow(
-          label: 'Host',
-          value: _currentHostLabel(),
-          icon: CustomIcons.FluentIcons.globe_20,
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Expanded(
-              child: _buildContextMetricRow(
-                label: 'Cookie',
-                value: widget.launchData.cookies?.trim().isNotEmpty == true
-                    ? 'YES'
-                    : '--',
-                icon: CustomIcons.FluentIcons.tag_20,
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: _buildContextMetricRow(
-                label: 'Headers',
-                value: _headerCountLabel(),
-                icon: CustomIcons.FluentIcons.list_20,
-              ),
-            ),
-          ],
-        ),
-        if (_hasContextDetails()) ...[
-          SizedBox(height: compact ? 10 : 12),
-          Text(
-            _contextDetailsSummary(),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: FluentTheme.of(context).typography.caption?.copyWith(
-                  color: AppTheme.textTertiary,
-                  fontSize: 10.5,
-                ),
-          ),
-        ],
-      ],
-    );
-  }
-
-  Widget _buildContextMetricRow({
-    required String label,
-    required String value,
-    IconData? icon,
-    bool compact = false,
-  }) {
-    return Container(
-      height: compact ? 28 : 32,
-      padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 9),
-      decoration: BoxDecoration(
-        color: AppTheme.bgLayer2.withValues(alpha: 0.76),
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-        border: Border.all(
-          color: AppTheme.borderSubtle.withValues(alpha: 0.72),
-        ),
-      ),
-      child: Row(
-        children: [
-          if (icon != null) ...[
-            Icon(icon, size: compact ? 11 : 12, color: AppTheme.textTertiary),
-            SizedBox(width: compact ? 5 : 6),
-          ],
-          Text(
-            label,
-            style: FluentTheme.of(context).typography.caption?.copyWith(
-                  color: AppTheme.textTertiary,
-                  fontSize: compact ? 10 : 10.5,
-                  fontWeight: FontWeight.w600,
-                ),
-          ),
-          SizedBox(width: compact ? 6 : 8),
-          Expanded(
-            child: Text(
-              value,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.right,
-              style: FluentTheme.of(context).typography.body?.copyWith(
-                    color: AppTheme.textPrimary,
-                    fontSize: compact ? 11 : 11.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildFieldBlock({
-    required String label,
-    required Widget child,
-  }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          label,
-          style: FluentTheme.of(context).typography.body?.copyWith(
-                color: AppTheme.textPrimary,
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-              ),
-        ),
-        const SizedBox(height: 6),
-        child,
-      ],
-    );
-  }
-
-  Widget _buildTextField({
-    required TextEditingController controller,
-    required String placeholder,
-    bool autofocus = false,
-    int maxLines = 1,
-    bool dense = false,
-  }) {
-    return Container(
-      decoration: BoxDecoration(
-        color: AppTheme.bgLayer2.withValues(alpha: 0.92),
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-        border: Border.all(
-          color: AppTheme.borderSubtle.withValues(alpha: 0.82),
-        ),
-      ),
-      child: TextBox(
-        controller: controller,
-        autofocus: autofocus,
-        maxLines: maxLines,
-        padding: EdgeInsets.symmetric(
-          horizontal: 12,
-          vertical: dense ? 8 : 9,
-        ),
-        style: FluentTheme.of(context).typography.body?.copyWith(
-              color: AppTheme.textPrimary,
-              fontSize: 12,
-            ),
-        placeholder: placeholder,
-        decoration: WidgetStateProperty.all(const BoxDecoration()),
-        onSubmitted: (_) => _handleSubmit(),
-      ),
-    );
-  }
-
-  Widget _buildSavePathField({bool dense = false}) {
-    return Row(
-      children: [
-        Expanded(
-          child: _buildTextField(
-            controller: _savePathController,
-            placeholder: t.popupDownloadSavePathPlaceholder,
-            dense: dense,
-          ),
-        ),
-        const SizedBox(width: 8),
-        Button(
-          onPressed: _isSubmitting ? null : _pickFolder,
-          style: ButtonStyle(
-            padding: WidgetStateProperty.all(EdgeInsets.zero),
-            backgroundColor: WidgetStateProperty.resolveWith((states) {
-              if (states.contains(WidgetState.pressed)) {
-                return AppTheme.bgLayer3;
-              }
-              if (states.contains(WidgetState.hovered)) {
-                return AppTheme.surfaceCardHover;
-              }
-              return AppTheme.bgLayer2.withValues(alpha: 0.9);
-            }),
-            shape: WidgetStateProperty.all(
-              RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-                side: BorderSide(
-                  color: AppTheme.borderSubtle.withValues(alpha: 0.82),
-                ),
-              ),
-            ),
-          ),
-          child: SizedBox(
-            width: dense ? 42 : 44,
-            height: dense ? 38 : 42,
-            child: Center(
-              child: Icon(
-                CustomIcons.FluentIcons.folder_open,
-                size: 14,
-                color: AppTheme.textPrimary,
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildCompactMetric({
-    required String title,
-    required String value,
-  }) {
-    return Container(
-      height: 40,
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      decoration: BoxDecoration(
-        color: AppTheme.bgLayer2.withValues(alpha: 0.92),
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-        border: Border.all(
-          color: AppTheme.borderSubtle.withValues(alpha: 0.82),
-        ),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: FluentTheme.of(context).typography.caption?.copyWith(
-                    color: AppTheme.textTertiary,
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.4,
-                  ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Flexible(
-            child: Text(
-              value,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.right,
-              style: FluentTheme.of(context).typography.body?.copyWith(
-                    color: AppTheme.textPrimary,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600,
-                  ),
-            ),
-          ),
-        ],
-      ),
+    return MiuixAnimatedProgressBar(
+      value: value,
+      colors: _miuix,
+      accentColor: accentColor,
+      height: 8,
+      indeterminate: indeterminate,
+      shimmer: shimmer,
     );
   }
 
   Widget _buildErrorBanner(String text) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-      decoration: BoxDecoration(
-        color: AppTheme.statusError.withValues(alpha: 0.10),
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-        border: Border.all(
-          color: AppTheme.statusError.withValues(alpha: 0.24),
-        ),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(
-            CustomIcons.FluentIcons.error_badge,
-            size: 14,
-            color: AppTheme.statusError,
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              text,
-              style: FluentTheme.of(context).typography.body?.copyWith(
-                    color: AppTheme.statusError,
-                    fontSize: 12,
-                    height: 1.35,
-                  ),
-            ),
-          ),
-        ],
-      ),
-    );
+    return MiuixPopupErrorBanner(
+        colors: _miuix, text: text, icon: CustomIcons.FluentIcons.error_badge);
   }
 
   Widget _buildActionBar() {
@@ -2068,273 +2367,115 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
   }
 
   Widget _buildComposeActionBar() {
-    return Container(
-      padding: const EdgeInsets.only(top: 12, bottom: 0),
-      decoration: BoxDecoration(
-        border: Border(
-          top: BorderSide(
-            color: AppTheme.borderSubtle.withValues(alpha: 0.72),
-          ),
-        ),
+    final miuix = _miuix;
+    return _buildActionRow([
+      MiuixPopupButton(
+        label: t.popupDownloadCancel,
+        icon: CustomIcons.FluentIcons.dismiss_20,
+        colors: miuix,
+        onPressed: _isSubmitting ? null : _closeWindow,
       ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  _effectivePreviewFileName(),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style:
-                      FluentTheme.of(context).typography.bodyStrong?.copyWith(
-                            color: AppTheme.textPrimary,
-                            fontSize: 12,
-                          ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  '${_currentHostLabel()}  •  ${_currentFolderLabel()}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: FluentTheme.of(context).typography.caption?.copyWith(
-                        color: AppTheme.textTertiary,
-                        fontSize: 10.5,
-                      ),
-                ),
-              ],
-            ),
-          ),
-          Button(
-            onPressed: _isSubmitting ? null : _closeWindow,
-            style: ButtonStyle(
-              padding: WidgetStateProperty.all(
-                const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(CustomIcons.FluentIcons.dismiss_20, size: 13),
-                const SizedBox(width: 8),
-                Text(t.popupDownloadCancel),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          FilledButton(
-            onPressed: _isSubmitting ? null : _handleSubmit,
-            style: ButtonStyle(
-              padding: WidgetStateProperty.all(
-                const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
-              ),
-            ),
-            child: _isSubmitting
-                ? Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: ProgressRing(strokeWidth: 2),
-                      ),
-                      const SizedBox(width: 8),
-                      Text(t.popupDownloadAdding),
-                    ],
-                  )
-                : Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(CustomIcons.FluentIcons.download, size: 13),
-                      const SizedBox(width: 8),
-                      Text(t.popupDownloadStart),
-                    ],
-                  ),
-          ),
-        ],
+      MiuixPopupButton(
+        label: _isSubmitting ? t.popupDownloadAdding : t.popupDownloadStart,
+        icon: CustomIcons.FluentIcons.download,
+        colors: miuix,
+        isPrimary: true,
+        isLoading: _isSubmitting,
+        onPressed: _isSubmitting ? null : _handleSubmit,
       ),
-    );
+    ], gap: _popupPairedActionGap);
   }
 
   Widget _buildProgressActionBar() {
+    final miuix = _miuix;
     final snapshot = _taskSnapshot;
     final canResume = snapshot?.isPaused == true || snapshot?.isFailed == true;
     final canPause =
         snapshot?.isDownloading == true || snapshot?.isMerging == true;
     final canToggle = canPause || canResume;
+    final isActiveTransfer = snapshot?.isDownloading == true ||
+        snapshot?.isPending == true ||
+        snapshot?.isMerging == true;
 
-    return Container(
-      padding: const EdgeInsets.only(top: 12, bottom: 0),
-      decoration: BoxDecoration(
-        border: Border(
-          top: BorderSide(
-            color: AppTheme.borderSubtle.withValues(alpha: 0.72),
-          ),
+    return _buildActionRow([
+      if (canToggle)
+        MiuixPopupButton(
+          label: canResume
+              ? t.popupDownloadActionResume
+              : t.popupDownloadActionPause,
+          icon: canResume
+              ? CustomIcons.FluentIcons.play_20
+              : CustomIcons.FluentIcons.pause_20,
+          colors: miuix,
+          isLoading: _isTransferActionBusy,
+          onPressed: _isTransferActionBusy ? null : _toggleTransferState,
         ),
+      MiuixPopupButton(
+        label: isActiveTransfer
+            ? t.popupDownloadActionBackground
+            : t.popupDownloadActionClose,
+        icon: isActiveTransfer
+            ? CustomIcons.FluentIcons.arrow_download_20
+            : CustomIcons.FluentIcons.dismiss_20,
+        colors: miuix,
+        isPrimary: true,
+        onPressed: _closeWindow,
       ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(
-              '${_statusLabel(snapshot?.status)}  •  ${_effectivePreviewFileName()}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: FluentTheme.of(context).typography.bodyStrong?.copyWith(
-                    color: AppTheme.textPrimary,
-                    fontSize: 11.5,
-                  ),
-            ),
-          ),
-          if (canToggle)
-            Button(
-              onPressed: _isTransferActionBusy ? null : _toggleTransferState,
-              style: ButtonStyle(
-                padding: WidgetStateProperty.all(
-                  const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-                ),
-              ),
-              child: _isTransferActionBusy
-                  ? const SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: ProgressRing(strokeWidth: 2),
-                    )
-                  : Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          canResume
-                              ? CustomIcons.FluentIcons.play_20
-                              : CustomIcons.FluentIcons.pause_20,
-                          size: 13,
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          canResume
-                              ? t.popupDownloadActionResume
-                              : t.popupDownloadActionPause,
-                        ),
-                      ],
-                    ),
-            ),
-          if (canToggle) const SizedBox(width: 8),
-          FilledButton(
-            onPressed: _closeWindow,
-            style: ButtonStyle(
-              padding: WidgetStateProperty.all(
-                const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  snapshot?.isDownloading == true ||
-                          snapshot?.isPending == true ||
-                          snapshot?.isMerging == true
-                      ? CustomIcons.FluentIcons.arrow_download_24
-                      : CustomIcons.FluentIcons.dismiss_24,
-                  size: 16,
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  snapshot?.isDownloading == true ||
-                          snapshot?.isPending == true ||
-                          snapshot?.isMerging == true
-                      ? t.popupDownloadActionBackground
-                      : t.popupDownloadActionClose,
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
+    ], gap: _popupPairedActionGap);
   }
 
   Widget _buildCompletedActionBar() {
-    return Container(
-      padding: const EdgeInsets.only(top: 12, bottom: 0),
-      decoration: BoxDecoration(
-        border: Border(
-          top: BorderSide(
-            color: AppTheme.borderSubtle.withValues(alpha: 0.72),
-          ),
-        ),
+    final miuix = _miuix;
+    final actions = [
+      MiuixPopupButton(
+        label: _openWithActionLabel,
+        icon: CustomIcons.FluentIcons.apps_20,
+        colors: miuix,
+        onPressed: _openDownloadedFileWithChooser,
       ),
-      child: Row(
-        children: [
-          Button(
-            onPressed: _openDownloadedFileWithChooser,
-            style: ButtonStyle(
-              padding: WidgetStateProperty.all(
-                const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(CustomIcons.FluentIcons.apps_20, size: 13),
-                const SizedBox(width: 6),
-                Text(_openWithActionLabel),
-              ],
-            ),
-          ),
-          const Spacer(),
-          FilledButton(
-            onPressed: _openDownloadedFile,
-            style: ButtonStyle(
-              padding: WidgetStateProperty.all(
-                const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(CustomIcons.FluentIcons.document_20, size: 13),
-                const SizedBox(width: 6),
-                Text(t.popupDownloadActionOpenFile),
-              ],
-            ),
-          ),
-          const SizedBox(width: 6),
-          Button(
-            onPressed: _openDownloadFolder,
-            style: ButtonStyle(
-              padding: WidgetStateProperty.all(
-                const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(CustomIcons.FluentIcons.folder_open_20, size: 13),
-                const SizedBox(width: 6),
-                Text(t.popupDownloadActionOpenFolder),
-              ],
-            ),
-          ),
-          const SizedBox(width: 6),
-          FilledButton(
-            onPressed: _closeWindow,
-            style: ButtonStyle(
-              padding: WidgetStateProperty.all(
-                const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-              ),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(CustomIcons.FluentIcons.dismiss_20, size: 13),
-                const SizedBox(width: 6),
-                Text(t.popupDownloadActionClose),
-              ],
-            ),
-          ),
+      MiuixPopupButton(
+        label: t.popupDownloadActionOpenFolder,
+        icon: CustomIcons.FluentIcons.folder_open_20,
+        colors: miuix,
+        onPressed: _openDownloadFolder,
+      ),
+      MiuixPopupButton(
+        label: t.popupDownloadActionClose,
+        colors: miuix,
+        onPressed: _closeWindow,
+      ),
+      MiuixPopupButton(
+        label: t.popupDownloadActionOpenFile,
+        icon: CustomIcons.FluentIcons.document_20,
+        colors: miuix,
+        isPrimary: true,
+        onPressed: _openDownloadedFile,
+      ),
+    ];
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final singleRow = constraints.maxWidth >= 620 * widget.textScaleFactor;
+        if (singleRow) return _buildActionRow(actions);
+        return Column(
+          children: [
+            _buildActionRow(actions.take(2).toList()),
+            const SizedBox(height: 8),
+            _buildActionRow(actions.skip(2).toList()),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildActionRow(List<Widget> actions, {double gap = 8}) {
+    return Row(
+      children: [
+        for (var i = 0; i < actions.length; i++) ...[
+          if (i > 0) SizedBox(width: gap),
+          Expanded(child: actions[i]),
         ],
-      ),
+      ],
     );
   }
 
@@ -2354,27 +2495,10 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
     return _defaultFileName;
   }
 
-  String _currentFolderLabel() {
-    final path = _savePathController.text.trim();
-    if (path.isEmpty) {
-      return 'Downloads';
-    }
-
-    final normalized = path.replaceAll('/', '\\');
-    final segments = normalized
-        .split('\\')
-        .where((segment) => segment.trim().isNotEmpty)
-        .toList();
-    if (segments.isEmpty) {
-      return normalized;
-    }
-    return segments.last;
-  }
-
   String _currentHostLabel() {
     final uri = Uri.tryParse(_urlController.text.trim());
     final host = uri?.host.trim() ?? '';
-    return host.isNotEmpty ? host : 'URL';
+    return host.isNotEmpty ? host : (uri?.scheme.toUpperCase() ?? '');
   }
 
   String _currentExtensionLabel() {
@@ -2384,31 +2508,6 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
       return fileName.substring(dotIndex + 1).toUpperCase();
     }
     return '--';
-  }
-
-  bool _hasContextDetails() {
-    return widget.launchData.referer?.trim().isNotEmpty == true ||
-        widget.launchData.userAgent?.trim().isNotEmpty == true;
-  }
-
-  String _contextDetailsSummary() {
-    final hasReferer = widget.launchData.referer?.trim().isNotEmpty == true;
-    final hasUserAgent = widget.launchData.userAgent?.trim().isNotEmpty == true;
-    if (hasReferer && hasUserAgent) {
-      return 'Additional request metadata available';
-    }
-    if (hasReferer) {
-      return 'Referer metadata available';
-    }
-    if (hasUserAgent) {
-      return 'User-Agent metadata available';
-    }
-    return '';
-  }
-
-  String _headerCountLabel() {
-    final count = widget.launchData.headers?.length ?? 0;
-    return count > 0 ? count.toString() : '--';
   }
 
   String _currentSavePathLabel() {
@@ -2425,32 +2524,65 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
   }
 
   String _summarySubtitle() {
-    if (_stage == _PopupWindowStage.progress && _taskSnapshot != null) {
-      return '${_downloadedSummary()}  •  ${_formatSpeed(_taskSnapshot!.speed)}';
+    return switch (_stage) {
+      _PopupWindowStage.compose => _composeTaskCapabilitySummary(),
+      _PopupWindowStage.progress ||
+      _PopupWindowStage.completed =>
+        _effectivePreviewFileName(),
+    };
+  }
+
+  String _composeTaskCapabilitySummary() {
+    final url = _urlController.text.trim();
+    if (url.isEmpty) {
+      return _isChinese ? '请输入或粘贴下载链接' : 'Enter or paste a download link';
     }
-    return '${_currentHostLabel()}  •  ${_currentFolderLabel()}';
-  }
+    final intent = DownloadIntent.parse(url);
+    if (!intent.isRecognized) {
+      return _isChinese ? '未识别的链接格式' : 'Unrecognized link format';
+    }
+    final kernel = KernelManager().isNeoNsfSelected ? 'NeoNSF' : 'NSFX';
+    final hasSessionAuth =
+        (widget.launchData.cookies?.trim().isNotEmpty ?? false) ||
+            (widget.launchData.referer?.trim().isNotEmpty ?? false) ||
+            (widget.launchData.headers?.isNotEmpty ?? false);
+    final hasKnownSize = widget.launchData.expectedSizeHint != null &&
+        widget.launchData.expectedSizeHint! > 0;
 
-  String _summaryPillLabel() {
-    return switch (_stage) {
-      _PopupWindowStage.compose => _currentExtensionLabel(),
-      _PopupWindowStage.progress => _taskSnapshot == null ||
-              _taskSnapshot!.isPending ||
-              _taskSnapshot!.isFailed ||
-              _taskSnapshot!.isPaused ||
-              _taskSnapshot!.isMerging
-          ? _statusLabel(_taskSnapshot?.status)
-          : _formatPercent(_taskSnapshot?.progress ?? 0),
-      _PopupWindowStage.completed => t.popupDownloadStatusCompleted,
-    };
-  }
-
-  Color _summaryPillAccent() {
-    return switch (_stage) {
-      _PopupWindowStage.compose => AppTheme.textPrimary,
-      _PopupWindowStage.progress => _statusAccent(_taskSnapshot?.status),
-      _PopupWindowStage.completed => AppTheme.statusSuccess,
-    };
+    switch (intent.type) {
+      case DownloadIntentType.http:
+        final scheme = (intent.uri?.scheme ?? 'http').toUpperCase();
+        final parts = <String>[
+          scheme,
+          _isChinese ? '$kernel 内核' : kernel,
+          if (hasKnownSize)
+            (_isChinese ? '支持分片续传' : 'Multi-segment ready')
+          else
+            (_isChinese ? '大小待探测' : 'Size pending probe'),
+          if (hasSessionAuth)
+            (_isChinese ? '已附带凭证' : 'Auth attached'),
+        ];
+        return parts.join(' · ');
+      case DownloadIntentType.magnet:
+        return _isChinese
+            ? 'Magnet 磁力链接 · 交由扩展插件处理'
+            : 'Magnet link · Handled by plugin';
+      case DownloadIntentType.torrentFile:
+        return _isChinese
+            ? 'Torrent 种子 · 交由扩展插件处理'
+            : 'Torrent file · Handled by plugin';
+      case DownloadIntentType.ed2k:
+        return _isChinese
+            ? 'ED2K 链接 · 交由扩展插件处理'
+            : 'ED2K link · Handled by plugin';
+      case DownloadIntentType.resolver:
+      case DownloadIntentType.custom:
+        return _isChinese
+            ? '扩展解析链接 · 将自动匹配处理器'
+            : 'Plugin resolver link · Auto-matched';
+      case DownloadIntentType.unsupported:
+        return _isChinese ? '未识别的链接格式' : 'Unrecognized link format';
+    }
   }
 
   String _statusLabel(String? status) {
@@ -2473,19 +2605,20 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
   }
 
   Color _statusAccent(String? status) {
+    final miuix = _miuix;
     switch (status) {
       case 'completed':
-        return AppTheme.statusSuccess;
+        return miuix.success;
       case 'failed':
-        return AppTheme.statusError;
+        return miuix.error;
       case 'paused':
-        return AppTheme.statusWarning;
+        return miuix.warning;
       case 'merging':
-        return AppTheme.accentLight;
+        return miuix.onTertiaryContainer;
       case 'pending':
-        return AppTheme.textSecondary;
+        return miuix.onSurfaceVariantSummary;
       default:
-        return AppTheme.accentPrimary;
+        return miuix.primary;
     }
   }
 
@@ -2495,10 +2628,7 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
       return t.popupDownloadProgressWaiting;
     }
     if (snapshot.isFailed) {
-      final error = snapshot.error?.trim();
-      return error != null && error.isNotEmpty
-          ? error
-          : t.popupDownloadStatusFailed;
+      return '';
     }
     if (snapshot.isPending) {
       final languageCode = Localizations.localeOf(context).languageCode;
@@ -2515,7 +2645,7 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
     final kernelVersion = isNeo
         ? AppConstants.neoKernelFullVersion
         : AppConstants.newKernelFullVersion;
-    return '${t.popupDownloadProgressHint} v$kernelVersion';
+    return '${isNeo ? 'NeoNSF' : 'NSFX'} v$kernelVersion';
   }
 
   String _downloadedSummary() {
@@ -2571,7 +2701,10 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
       final shouldClearSuggestedName = !_hasUserEditedFileName &&
           (_fileNameController.text.trim().isEmpty ||
               _fileNameController.text.trim() == _lastSuggestedFileName);
-      setState(() => _parsedFileName = null);
+      setState(() {
+        _parsedFileName = null;
+        _errorText = null;
+      });
       if (shouldClearSuggestedName) {
         _setFileNameFromSuggestion('');
       }
@@ -3050,7 +3183,9 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
   }
 
   Future<void> _handleSubmit() async {
-    if (_isSubmitting) {
+    if (_stage != _PopupWindowStage.compose ||
+        !_windowVisible ||
+        _isSubmitting) {
       return;
     }
 
@@ -3221,70 +3356,44 @@ class _PopupWindowPageState extends State<PopupWindowPage> {
   }
 }
 
-class _WindowFrameButton extends StatefulWidget {
+class _WindowFrameButton extends StatelessWidget {
   const _WindowFrameButton({
     required this.debugLabel,
+    required this.tooltip,
     required this.icon,
+    required this.colors,
     this.onPointerDownLog,
     required this.onPressed,
     this.isDestructive = false,
   });
 
   final String debugLabel;
+  final String tooltip;
   final IconData icon;
+  final MiuixPopupColors colors;
   final ValueChanged<String>? onPointerDownLog;
   final VoidCallback? onPressed;
   final bool isDestructive;
 
   @override
-  State<_WindowFrameButton> createState() => _WindowFrameButtonState();
-}
-
-class _WindowFrameButtonState extends State<_WindowFrameButton> {
-  bool _isHovered = false;
-
-  @override
   Widget build(BuildContext context) {
-    final disabled = widget.onPressed == null;
-    final backgroundColor = disabled
-        ? Colors.transparent
-        : widget.isDestructive
-            ? (_isHovered ? const Color(0xFFc42b1c) : Colors.transparent)
-            : (_isHovered
-                ? AppTheme.bgLayer3.withValues(alpha: 0.9)
-                : Colors.transparent);
-    final foregroundColor = disabled
-        ? AppTheme.textDisabled
-        : widget.isDestructive
-            ? (_isHovered ? Colors.white : AppTheme.textSecondary)
-            : (_isHovered ? AppTheme.textPrimary : AppTheme.textSecondary);
-
-    return MouseRegion(
-      onEnter: (_) => setState(() => _isHovered = true),
-      onExit: (_) => setState(() => _isHovered = false),
-      child: Listener(
-        behavior: HitTestBehavior.opaque,
-        onPointerDown: (event) {
-          widget.onPointerDownLog?.call(
-            'Window button ${widget.debugLabel} pointer down x=${event.position.dx.toStringAsFixed(1)} y=${event.position.dy.toStringAsFixed(1)} enabled=${widget.onPressed != null}',
-          );
-          widget.onPressed?.call();
-        },
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 120),
-          width: 32,
-          height: 24,
-          decoration: BoxDecoration(
-            color: backgroundColor,
-            borderRadius: BorderRadius.circular(4.5),
-          ),
-          child: Icon(
-            widget.icon,
-            size: 13,
-            color: foregroundColor,
-          ),
-        ),
-      ),
+    return MiuixPopupIconButton(
+      tooltip: tooltip,
+      icon: icon,
+      colors: colors,
+      dimension: 32,
+      iconSize: 15,
+      subtle: true,
+      isDestructive: isDestructive,
+      onPressed: onPressed,
+      onTapDown: onPressed == null
+          ? null
+          : (details) {
+              final position = details.globalPosition;
+              onPointerDownLog?.call(
+                'Window button $debugLabel pointer down x=${position.dx.toStringAsFixed(1)} y=${position.dy.toStringAsFixed(1)} enabled=${onPressed != null}',
+              );
+            },
     );
   }
 }

@@ -15,6 +15,7 @@ int? _readPositiveInt(Object? raw) {
 class DownloadProgressData {
   final String taskId;
   final String filename;
+  final String? filePath;
   final String status;
   final double progress;
   final int downloadedSize;
@@ -27,6 +28,7 @@ class DownloadProgressData {
   DownloadProgressData({
     required this.taskId,
     required this.filename,
+    this.filePath,
     required this.status,
     required this.progress,
     required this.downloadedSize,
@@ -40,6 +42,8 @@ class DownloadProgressData {
   Map<String, dynamic> toJson() => {
         'task_id': taskId,
         'filename': filename,
+        if (filePath != null && filePath!.trim().isNotEmpty)
+          'file_path': filePath,
         'status': status,
         'progress': progress,
         'downloaded_size': downloadedSize,
@@ -225,12 +229,25 @@ class PopupProgressService {
 
     // 处理 HTTP 轮询请求
     if (request.uri.path == '/api/progress' && request.method == 'GET') {
-      final taskId = request.uri.queryParameters['task_id'] ?? _activeTaskId;
+      // 独立弹窗通过 HTTP 轮询查看进度时，同样需要阻止主窗口托盘极致精简模式挂起进度流。
+      AppPowerModeService().noteBackgroundActivity();
+      final explicitTaskId = request.uri.queryParameters['task_id']?.trim();
+      final taskId = (explicitTaskId != null && explicitTaskId.isNotEmpty)
+          ? explicitTaskId
+          : _activeTaskId;
       final progress = _getProgressData(taskId);
 
       request.response.headers.contentType = ContentType.json;
-      request.response
-          .write(jsonEncode(progress?.toJson() ?? {'error': 'No active task'}));
+      request.response.write(
+        jsonEncode(
+          progress?.toJson() ??
+              {
+                'error': 'No active task',
+                if (explicitTaskId != null && explicitTaskId.isNotEmpty)
+                  'task_removed': true,
+              },
+        ),
+      );
       await request.response.close();
       return;
     }
@@ -535,6 +552,7 @@ class PopupProgressService {
     return DownloadProgressData(
       taskId: task.id,
       filename: task.fileName,
+      filePath: task.filePath,
       status: task.status.name,
       progress: progressPercent,
       downloadedSize: downloadedSize,

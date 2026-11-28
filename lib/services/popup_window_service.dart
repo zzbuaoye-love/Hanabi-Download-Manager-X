@@ -10,6 +10,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../widgets/popup_download_dialog.dart';
 import 'client_config_service.dart';
+import 'font_service.dart';
 import 'kernel/kernel_manager.dart';
 import 'logger_service.dart';
 import 'window_effect_service.dart';
@@ -106,13 +107,31 @@ class PopupWindowService {
 
     try {
       final downloadDir = await KernelManager().getDownloadDir();
-      final localeTag =
-          WidgetsBinding.instance.platformDispatcher.locale.toLanguageTag();
+      final context = navigatorKey.currentContext;
+      final activeLocale = (context != null && context.mounted)
+          ? (Localizations.maybeLocaleOf(context) ??
+              WidgetsBinding.instance.platformDispatcher.locale)
+          : WidgetsBinding.instance.platformDispatcher.locale;
+      final localeTag = activeLocale.toLanguageTag();
+      final clientConfig = ClientConfigService();
+      final themeMode = clientConfig.getThemeMode();
+      final scaleFactor = clientConfig.getWindowScaleFactor();
       final windowTitle = previewStage == null
           ? 'Hanabi Download Pop ${DateTime.now().microsecondsSinceEpoch}'
           : 'Hanabi Popup Preview ${previewStage.name} ${DateTime.now().microsecondsSinceEpoch}';
       final windowEffectPayload = await _currentWindowEffectPayload();
       final guardNativeEffect = _shouldGuardNativeEffect(windowEffectPayload);
+      FontStack? fontStack;
+      Map<String, String>? customFonts;
+      if (context != null && context.mounted) {
+        try {
+          final fontService = Provider.of<FontService>(context, listen: false);
+          fontStack = fontService.resolveFontStack(activeLocale);
+          if (fontService.customFonts.isNotEmpty) {
+            customFonts = Map<String, String>.from(fontService.customFonts);
+          }
+        } catch (_) {}
+      }
 
       final payload = <String, dynamic>{
         'url': url,
@@ -123,6 +142,15 @@ class PopupWindowService {
             ? downloadDir!.trim()
             : '',
         if (localeTag.trim().isNotEmpty) 'locale': localeTag,
+        if (themeMode.trim().isNotEmpty) 'theme_mode': themeMode.trim(),
+        if (scaleFactor.isFinite && scaleFactor > 0)
+          'scale_factor': scaleFactor,
+        if (fontStack != null && fontStack.primaryFamily.trim().isNotEmpty)
+          'font_family': fontStack.primaryFamily.trim(),
+        if (fontStack != null && fontStack.fallbackFamilies.isNotEmpty)
+          'font_family_fallback': fontStack.fallbackFamilies,
+        if (customFonts != null && customFonts.isNotEmpty)
+          'custom_fonts': customFonts,
         if (referer?.trim().isNotEmpty ?? false) 'referer': referer!.trim(),
         if (userAgent?.trim().isNotEmpty ?? false)
           'user_agent': userAgent!.trim(),
