@@ -28,39 +28,41 @@ abstract class AppInfo {
 // =============================================================================
 // Download Kernels & Build Specifications
 // (Build Number): b{YYMMDD}-{kernel_code}-{channel_code}
-// - '-r' -> Release 
-// - '-b' -> Beta
-// - '-a' -> Alpha   
+// - '-r'   -> Release
+// - '-rc*' -> Release Candidate
+// - '-b'   -> Beta
+// - '-a'   -> Alpha
 // =============================================================================
 abstract class KernelConstants {
   // --- NSFX ---
   static const String nsfxName = 'NSFX';
-  static const String nsfxVersion = '3.0.0';
-  static const String nsfxBuildNumber = 'b260724-nsfx3-r';
+  static const String nsfxVersion = '3.1.0';
+  static const String nsfxBuildNumber = 'b261128-nsfx3-r';
   static const String nsfxFullName = 'Next Speed Force X';
 
   // --- NeoNSF ---
   static const String neoName = 'NeoNSF';
-  static const String neoVersion = '1.0.0';
-  static const String neoBuildNumber = 'b260724-nnsf-b';
+  static const String neoVersion = '1.0-rc1';
+  static const String neoBuildNumber = 'b261128-nnsf-rc1';
   static const String neoFullName = 'Neo Next Speed Force';
 
-  /// (-r -> Release, -b -> Beta, -a -> Alpha)
+  /// (-r -> Release, -rc* -> RC, -b -> Beta, -a -> Alpha)
   static String parseChannel(String buildNumber) {
     final lower = buildNumber.trim().toLowerCase();
     if (lower.endsWith('-r')) return 'Release';
+    if (RegExp(r'-rc\d*$').hasMatch(lower)) return 'RC';
     if (lower.endsWith('-b')) return 'Beta';
     if (lower.endsWith('-a')) return 'Alpha';
     return 'Release';
   }
 
-  /// NSFX：Next Speed Force X / 3.0.0 / Release · Build b260724-nsfx3-r
+  /// NSFX：Next Speed Force X / 3.1.0 / Release · Build b261128-nsfx3-r
   static String get nsfxFormattedString {
     final ch = parseChannel(nsfxBuildNumber);
     return '$nsfxFullName / $nsfxVersion / $ch · Build $nsfxBuildNumber';
   }
 
-  /// NeoNSF：Neo Next Speed Force / 1.0.0 / Beta · Build b260724-nnsf-b
+  /// NeoNSF：Neo Next Speed Force / 1.0-rc1 / RC · Build b261128-nnsf-rc1
   static String get neoFormattedString {
     final ch = parseChannel(neoBuildNumber);
     return '$neoFullName / $neoVersion / $ch · Build $neoBuildNumber';

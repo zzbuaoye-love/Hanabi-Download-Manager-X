@@ -13,7 +13,7 @@
 
 </div>
 
-![Preview](readme_assets/image1.png)
+<!-- ![Preview](readme_assets/image1.png) -->
 
 使用 Flutter 构建的 Windows 桌面下载管理器。双内核（NSFX + NeoNSF）、多线程分段、断点续传，以及进程隔离的插件系统。
 
@@ -50,3 +50,8 @@ flutter run
 > 只要使用提供的 MIT 协议插件 API，你可以自由开发开源或闭源插件，`不会受` GPLv3 传染性要求影响
 
 [隐私政策](https://x.zzbuaoye.net/privacy) · [服务条款](https://x.zzbuaoye.net/terms) · Copyright © 2026 [ZZBuAoYe](https://zzbuaoye.net)
+
+
+### 浏览器扩展配对
+
+Windows 桌面端启动后，扩展会自动配对。请同时更新桌面端和扩展。应用内更新从官方 GitHub Release 获取 SHA-256，校验通过后才安装，包括已下载到本地的 ZIP。
