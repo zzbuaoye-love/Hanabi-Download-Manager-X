@@ -19,6 +19,7 @@ import {
   normalizeBrowserDownloadHandlingMode,
   normalizePortMode,
   type BrowserDownloadHandlingMode,
+  type PortMode,
 } from '@/lib/storage';
 
 const HEARTBEAT_ALARM = 'hanabi-connection-heartbeat';
@@ -26,10 +27,13 @@ const DESKTOP_REQUEST_TIMEOUT = 3000;
 const DESKTOP_HEALTH_REQUEST_TIMEOUT = 650;
 const CONNECTED_CHECK_CACHE_TTL = 30 * 1000;
 const DISCONNECTED_CHECK_CACHE_TTL = 30 * 1000;
+const AUTO_HANDOFF_CONNECTED_RECHECK_TTL = 2 * 1000;
 const HEARTBEAT_MIN_INTERVAL = 3 * 60 * 1000;
 const HEARTBEAT_ALARM_INTERVAL_MINUTES = 3;
 const NEARBY_SCAN_PORT_RANGE = 3;
 const PORT_SCAN_CONCURRENCY = 4;
+const MAX_CONCURRENT_DESKTOP_HANDOFFS = 4;
+const TELEMETRY_PUSH_COALESCE_MS = 1000;
 const HEADER_SNAPSHOT_TTL = 45 * 1000;
 const HEADER_SNAPSHOT_LIMIT = 80;
 const MAX_HEADER_VALUE_LENGTH = 8192;
@@ -37,7 +41,11 @@ const MAX_HEADER_TOTAL_CHARS = 24 * 1024;
 const NOTIFICATION_DEDUP_TTL = 4000;
 const AUTO_HANDOFF_DEDUP_TTL = 4000;
 const AUTO_HANDOFF_ID_DEDUP_TTL = 6000;
+const MAX_RECENT_DEDUP_ENTRIES = 1000;
 const PRUNE_INTERVAL = 10 * 1000;
+const MAX_LOG_ENTRIES = 100;
+const MAX_LOGS_PER_PUSH = 40;
+const SESSION_WAKE_COUNT_KEY = 'hanabi_sw_wake_count';
 
 const CAPTURED_HEADER_NAMES = new Set([
   'accept',
@@ -58,6 +66,47 @@ const HEADER_CAPTURE_FILTER = {
 >[1];
 
 type PortScanMode = 'primary' | 'nearby' | 'full';
+const PORT_SCAN_RANK: Record<PortScanMode, number> = {
+  primary: 0,
+  nearby: 1,
+  full: 2,
+};
+type LogLevel = 'info' | 'warn' | 'error';
+type LogCategory = 'sw' | 'network' | 'webRequest' | 'download' | 'alarm';
+
+export type ExtensionLogEntry = {
+  id: number;
+  ts: number;
+  level: LogLevel;
+  category: LogCategory;
+  message: string;
+  durationMs?: number;
+};
+
+export type ExtensionTelemetrySnapshot = {
+  swStartedAt: number;
+  swUptimeMs: number;
+  swWakeCount: number;
+  lastHydrateDurationMs: number;
+  webRequestAttached: boolean;
+  webRequestEventsTotal: number;
+  webRequestLoopbackSkipped: number;
+  webRequestFilteredOut: number;
+  headerCacheSize: number;
+  headerCacheLimit: number;
+  headerCacheEstimatedBytes: number;
+  healthChecksTotal: number;
+  healthChecksFailed: number;
+  lastHealthLatencyMs: number;
+  avgHealthLatencyMs: number;
+  lastPortScanMode: PortScanMode;
+  lastPortScanDurationMs: number;
+  totalPortsProbed: number;
+  handoffsSucceeded: number;
+  handoffsFailed: number;
+  handoffsSkippedSmallFile: number;
+  contextMenuDownloads: number;
+};
 
 const MENU_IDS = {
   link: 'hanabi-send-link',
@@ -71,6 +120,7 @@ let initializePromise: Promise<void> | null = null;
 let hydratePromise: Promise<void> | null = null;
 let contextMenuSyncPromise: Promise<void> = Promise.resolve();
 let connectionCheckPromise: Promise<boolean> | null = null;
+let connectionCheckScanMode: PortScanMode = 'primary';
 let lastConnectionCheck:
   | {
       checkedAt: number;
@@ -88,11 +138,49 @@ let lastDesktopHandoffPolicy: DesktopHandoffPolicy = {
 let headerCaptureEnabled = false;
 let lastPruneTime = 0;
 
+let cachedSettings: ExtensionSettings | null = null;
+let settingsLoadPromise: Promise<ExtensionSettings> | null = null;
+let settingsVersion = 0;
+
+let telemetryPushTimer: ReturnType<typeof setTimeout> | null = null;
+let telemetryPushInFlight: Promise<boolean> | null = null;
+let telemetryPushPending = false;
+let telemetryPushPendingIncludeAll = false;
+
+let activeDesktopHandoffs = 0;
+let pendingDesktopHandoffHead = 0;
+const pendingDesktopHandoffResolvers: Array<() => void> = [];
+
+// Bounded runtime telemetry & ring-buffer logs
+const swStartedAt = Date.now();
+let swWakeCount = 1;
+let lastHydrateDurationMs = 0;
+let webRequestEventsTotal = 0;
+let webRequestLoopbackSkipped = 0;
+let webRequestFilteredOut = 0;
+let healthChecksTotal = 0;
+let healthChecksFailed = 0;
+let lastHealthLatencyMs = 0;
+let healthLatencySumMs = 0;
+let healthLatencySamples = 0;
+let lastPortScanMode: PortScanMode = 'primary';
+let lastPortScanDurationMs = 0;
+let totalPortsProbed = 0;
+let handoffsSucceeded = 0;
+let handoffsFailed = 0;
+let handoffsSkippedSmallFile = 0;
+let contextMenuDownloads = 0;
+
+let nextLogId = 1;
+let lastPushedLogId = 0;
+const recentLogs: ExtensionLogEntry[] = [];
+
 type HeaderRecord = Record<string, string>;
 type HeaderSnapshot = {
   headers: HeaderRecord;
   capturedAt: number;
   supportsRange: boolean;
+  estimatedBytes: number;
 };
 
 type DesktopBridgeResponse = {
@@ -132,6 +220,7 @@ type ConnectionCheckOptions = {
   force?: boolean;
   sendHeartbeat?: boolean;
   portScan?: PortScanMode;
+  maxAgeMs?: number;
 };
 
 type FetchDesktopOptions = {
@@ -145,6 +234,18 @@ type DesktopHandoffPolicy = {
   smallFileThreshold: number;
 };
 
+type ExtensionSettings = {
+  isConnected: boolean;
+  popupLocale: string;
+  shouldDisableExtension: boolean;
+  enableAutomaticHandoff: boolean;
+  enableContextMenus: boolean;
+  showNotifications: boolean;
+  showConnectionBadge: boolean;
+  desktopServicePort: number;
+  portMode: PortMode;
+};
+
 const browserKind = isFirefoxBrowser() ? 'firefox' : 'chromium';
 const browserDisplayName = isFirefoxBrowser() ? 'Firefox' : 'Chromium';
 const sessionId = `${browserKind}-${browser.runtime.id}-${Date.now()}-${Math.random()
@@ -156,11 +257,209 @@ const recentNotifications = new Map<string, number>();
 const recentAutomaticHandoffs = new Map<string, number>();
 const recentAutomaticDownloadIds = new Map<string, number>();
 
-function pruneRecentEntries(cache: Map<string, number>, now = Date.now()) {
-  for (const [key, expiresAt] of cache.entries()) {
-    if (expiresAt <= now) {
-      cache.delete(key);
+function recordLog(
+  level: LogLevel,
+  category: LogCategory,
+  message: string,
+  durationMs?: number,
+) {
+  const entry: ExtensionLogEntry = {
+    id: nextLogId++,
+    ts: Date.now(),
+    level,
+    category,
+    message,
+    ...(durationMs !== undefined
+      ? { durationMs: Math.max(0, Math.round(durationMs)) }
+      : {}),
+  };
+  recentLogs.push(entry);
+  if (recentLogs.length > MAX_LOG_ENTRIES) {
+    recentLogs.splice(0, recentLogs.length - MAX_LOG_ENTRIES);
+  }
+}
+
+function estimateHeaderCacheBytes() {
+  let total = 0;
+  for (const snapshot of headerSnapshotsByUrl.values()) {
+    total += snapshot.estimatedBytes;
+  }
+  return total;
+}
+
+function getTelemetrySnapshot(): ExtensionTelemetrySnapshot {
+  const now = Date.now();
+  return {
+    swStartedAt,
+    swUptimeMs: Math.max(0, now - swStartedAt),
+    swWakeCount,
+    lastHydrateDurationMs: Math.round(lastHydrateDurationMs),
+    webRequestAttached: headerCaptureEnabled,
+    webRequestEventsTotal,
+    webRequestLoopbackSkipped,
+    webRequestFilteredOut,
+    headerCacheSize: headerSnapshotsByUrl.size,
+    headerCacheLimit: HEADER_SNAPSHOT_LIMIT,
+    headerCacheEstimatedBytes: estimateHeaderCacheBytes(),
+    healthChecksTotal,
+    healthChecksFailed,
+    lastHealthLatencyMs: Math.round(lastHealthLatencyMs),
+    avgHealthLatencyMs:
+      healthLatencySamples > 0
+        ? Math.round(healthLatencySumMs / healthLatencySamples)
+        : 0,
+    lastPortScanMode,
+    lastPortScanDurationMs: Math.round(lastPortScanDurationMs),
+    totalPortsProbed,
+    handoffsSucceeded,
+    handoffsFailed,
+    handoffsSkippedSmallFile,
+    contextMenuDownloads,
+  };
+}
+
+function collectLogsForPush(includeAll = false) {
+  const candidates = includeAll
+    ? recentLogs
+    : recentLogs.filter((entry) => entry.id > lastPushedLogId);
+  return candidates.slice(-MAX_LOGS_PER_PUSH);
+}
+
+function markLogsPushed(logs: ExtensionLogEntry[]) {
+  if (logs.length === 0) return;
+  const maxId = logs[logs.length - 1]?.id ?? lastPushedLogId;
+  if (maxId > lastPushedLogId) {
+    lastPushedLogId = maxId;
+  }
+}
+
+async function incrementPersistentWakeCount() {
+  try {
+    const sessionStorage = (
+      browser.storage as unknown as {
+        session?: {
+          get: (keys: Record<string, unknown>) => Promise<Record<string, unknown>>;
+          set: (items: Record<string, unknown>) => Promise<void>;
+        };
+      }
+    ).session;
+    if (!sessionStorage) {
+      return;
     }
+    const stored = await sessionStorage.get({ [SESSION_WAKE_COUNT_KEY]: 0 });
+    const prev = Number(stored[SESSION_WAKE_COUNT_KEY] ?? 0);
+    swWakeCount = Number.isFinite(prev) && prev >= 0 ? Math.trunc(prev) + 1 : 1;
+    await sessionStorage.set({ [SESSION_WAKE_COUNT_KEY]: swWakeCount });
+  } catch {
+    // Fallback to in-memory wake count when storage.session is unavailable.
+  }
+}
+
+function pruneRecentEntries(cache: Map<string, number>, now = Date.now()) {
+  for (const [key, expiresAt] of cache) {
+    if (expiresAt > now) {
+      break;
+    }
+    cache.delete(key);
+  }
+}
+
+function rememberRecentEntry(
+  cache: Map<string, number>,
+  key: string,
+  expiresAt: number,
+) {
+  cache.delete(key);
+  cache.set(key, expiresAt);
+  while (cache.size > MAX_RECENT_DEDUP_ENTRIES) {
+    const oldestKey = cache.keys().next().value as string | undefined;
+    if (oldestKey === undefined) {
+      break;
+    }
+    cache.delete(oldestKey);
+  }
+}
+
+function normalizeExtensionSettings(
+  raw: Record<string, unknown>,
+): ExtensionSettings {
+  return {
+    isConnected: raw[STORAGE_KEYS.isConnected] === true,
+    popupLocale: String(
+      raw[STORAGE_KEYS.popupLocale] ??
+        STORAGE_DEFAULTS[STORAGE_KEYS.popupLocale],
+    ),
+    shouldDisableExtension: raw[STORAGE_KEYS.shouldDisableExtension] === true,
+    enableAutomaticHandoff:
+      raw[STORAGE_KEYS.enableAutomaticHandoff] !== false,
+    enableContextMenus: raw[STORAGE_KEYS.enableContextMenus] !== false,
+    showNotifications: raw[STORAGE_KEYS.showNotifications] !== false,
+    showConnectionBadge: raw[STORAGE_KEYS.showConnectionBadge] !== false,
+    desktopServicePort: normalizeDesktopServicePort(
+      raw[STORAGE_KEYS.desktopServicePort],
+    ),
+    portMode: normalizePortMode(raw[STORAGE_KEYS.portMode]),
+  };
+}
+
+async function getExtensionSettings(): Promise<ExtensionSettings> {
+  if (cachedSettings) {
+    return cachedSettings;
+  }
+  if (!settingsLoadPromise) {
+    const versionAtStart = settingsVersion;
+    settingsLoadPromise = browser.storage.local
+      .get(STORAGE_DEFAULTS)
+      .then((values) => {
+        const normalized = normalizeExtensionSettings(values);
+        if (settingsVersion === versionAtStart) {
+          cachedSettings = normalized;
+        }
+        return normalized;
+      })
+      .finally(() => {
+        settingsLoadPromise = null;
+      });
+  }
+  return settingsLoadPromise;
+}
+
+function applySettingsChanges(
+  changes: Record<string, { newValue?: unknown }>,
+) {
+  settingsVersion++;
+  if (!cachedSettings) {
+    return;
+  }
+
+  const nextRaw: Record<string, unknown> = {
+    [STORAGE_KEYS.isConnected]: cachedSettings.isConnected,
+    [STORAGE_KEYS.popupLocale]: cachedSettings.popupLocale,
+    [STORAGE_KEYS.shouldDisableExtension]:
+      cachedSettings.shouldDisableExtension,
+    [STORAGE_KEYS.enableAutomaticHandoff]:
+      cachedSettings.enableAutomaticHandoff,
+    [STORAGE_KEYS.enableContextMenus]: cachedSettings.enableContextMenus,
+    [STORAGE_KEYS.showNotifications]: cachedSettings.showNotifications,
+    [STORAGE_KEYS.showConnectionBadge]: cachedSettings.showConnectionBadge,
+    [STORAGE_KEYS.desktopServicePort]: cachedSettings.desktopServicePort,
+    [STORAGE_KEYS.portMode]: cachedSettings.portMode,
+  };
+  let changed = false;
+
+  for (const key of Object.keys(nextRaw)) {
+    if (key in changes) {
+      const nextValue = changes[key]?.newValue;
+      nextRaw[key] =
+        nextValue === undefined
+          ? STORAGE_DEFAULTS[key as keyof typeof STORAGE_DEFAULTS]
+          : nextValue;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    cachedSettings = normalizeExtensionSettings(nextRaw);
   }
 }
 
@@ -183,28 +482,27 @@ function orderPortsByDistance(ports: number[], center: number) {
 }
 
 async function getStoredDesktopServicePort() {
-  const values = await browser.storage.local.get({
-    [STORAGE_KEYS.desktopServicePort]:
-      STORAGE_DEFAULTS[STORAGE_KEYS.desktopServicePort],
-  });
-
-  return normalizeDesktopServicePort(values[STORAGE_KEYS.desktopServicePort]);
-}
-
-async function getPortMode() {
-  const values = await browser.storage.local.get({
-    [STORAGE_KEYS.portMode]: STORAGE_DEFAULTS[STORAGE_KEYS.portMode],
-  });
-  return normalizePortMode(values[STORAGE_KEYS.portMode]);
+  const settings = await getExtensionSettings();
+  return settings.desktopServicePort;
 }
 
 async function persistDesktopServicePort(port: number) {
   // In 'fixed' or 'manual' mode, do not auto-update the stored port
-  const mode = await getPortMode();
-  if (mode === 'fixed' || mode === 'manual') {
+  const settings = await getExtensionSettings();
+  if (settings.portMode === 'fixed' || settings.portMode === 'manual') {
     return normalizeDesktopServicePort(port);
   }
   const normalizedPort = normalizeDesktopServicePort(port);
+  if (settings.desktopServicePort === normalizedPort) {
+    return normalizedPort;
+  }
+  settingsVersion++;
+  if (cachedSettings) {
+    cachedSettings = {
+      ...cachedSettings,
+      desktopServicePort: normalizedPort,
+    };
+  }
   await browser.storage.local.set({
     [STORAGE_KEYS.desktopServicePort]: normalizedPort,
   });
@@ -215,7 +513,8 @@ async function resolveDesktopServicePorts(
   preferredPort?: number,
   scanMode: PortScanMode = 'primary',
 ): Promise<{ primaryPorts: number[]; scanPorts: number[] }> {
-  const mode = await getPortMode();
+  const settings = await getExtensionSettings();
+  const mode = settings.portMode;
 
   // 'fixed' mode: always use the compiled default bridge port only
   if (mode === 'fixed') {
@@ -227,7 +526,7 @@ async function resolveDesktopServicePorts(
 
   const storedPort =
     preferredPort === undefined
-      ? await getStoredDesktopServicePort()
+      ? settings.desktopServicePort
       : normalizeDesktopServicePort(preferredPort);
 
   // 'manual' mode: only try the user-specified stored port, no fallback probing
@@ -252,12 +551,43 @@ async function resolveDesktopServicePorts(
     return {
       primaryPorts,
       scanPorts: allScanPorts.filter(
-        (port) => Math.abs(port - DEFAULT_DESKTOP_SERVICE_PORT) <= NEARBY_SCAN_PORT_RANGE,
+        (port) =>
+          Math.abs(port - DEFAULT_DESKTOP_SERVICE_PORT) <=
+          NEARBY_SCAN_PORT_RANGE,
       ),
     };
   }
 
   return { primaryPorts, scanPorts: allScanPorts };
+}
+
+let pairKeyPromise: Promise<CryptoKey> | undefined;
+
+function getPairKey() {
+  return pairKeyPromise ??= (async () => {
+    let bridgePairKey: unknown;
+    try {
+      bridgePairKey = await browser.runtime.sendNativeMessage('dev.zzbuaoye.hanabi', {});
+    } catch {
+      // Existing manually paired profiles can still use an older desktop build.
+      ({ bridgePairKey } = await browser.storage.local.get('bridgePairKey'));
+    }
+    if (typeof bridgePairKey !== 'string') throw new Error('Pair this extension in its options');
+    return crypto.subtle.importKey('raw', decodeBase64(bridgePairKey), 'AES-GCM', false, ['encrypt', 'decrypt']);
+  })().catch(error => {
+    pairKeyPromise = undefined;
+    throw error;
+  });
+}
+
+function decodeBase64(value: string) {
+  return Uint8Array.from(atob(value), ch => ch.charCodeAt(0));
+}
+
+function encodeBase64(bytes: Uint8Array) {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
 }
 
 async function fetchSinglePortJson<T extends DesktopBridgeResponse>(
@@ -273,7 +603,9 @@ async function fetchSinglePortJson<T extends DesktopBridgeResponse>(
     if (externalSignal.aborted) {
       controller.abort();
     } else {
-      externalSignal.addEventListener('abort', abortFromExternal, { once: true });
+      externalSignal.addEventListener('abort', abortFromExternal, {
+        once: true,
+      });
     }
   }
 
@@ -281,19 +613,31 @@ async function fetchSinglePortJson<T extends DesktopBridgeResponse>(
     controller.abort();
   }, timeoutMs);
 
-  try {
-    const response = await fetch(
-      `${getHanabiDesktopServiceUrl(candidatePort)}${path}`,
-      {
-        ...init,
-        signal: controller.signal,
-      },
-    );
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
-    }
+  totalPortsProbed++;
 
-    const data = (await response.json()) as T;
+  try {
+    const key = await getPairKey();
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const nonce = encodeBase64(iv);
+    const time = Date.now();
+    const context = `${path}|${time}|${nonce}`;
+    const encoder = new TextEncoder();
+    const ciphertext = await crypto.subtle.encrypt({
+      name: 'AES-GCM', iv, additionalData: encoder.encode('request|' + context),
+    }, key, encoder.encode(String(init?.body ?? '{}')));
+    const response = await fetch(`${getHanabiDesktopServiceUrl(candidatePort)}${path}`, {
+      method: 'POST', redirect: 'error', signal: controller.signal,
+      headers: { 'Content-Type': 'application/json', 'X-Hanabi-Envelope': '1' },
+      body: JSON.stringify({ nonce, time, data: encodeBase64(new Uint8Array(ciphertext)) }),
+    });
+    if (response.status === 403) pairKeyPromise = undefined;
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const reply = await response.json();
+    const plaintext = await crypto.subtle.decrypt({
+      name: 'AES-GCM', iv: decodeBase64(reply.nonce),
+      additionalData: encoder.encode('response|' + context),
+    }, key, decodeBase64(reply.data));
+    const data = JSON.parse(new TextDecoder().decode(plaintext)) as T;
     const resolvedPort = normalizeDesktopServicePort(
       data.api_port ?? candidatePort,
     );
@@ -315,8 +659,10 @@ async function fetchDesktopJson<T extends DesktopBridgeResponse>(
   init?: RequestInit,
   options: FetchDesktopOptions = {},
 ) {
+  const startedAt = Date.now();
   const scanMode = options.portScan ?? 'primary';
   const timeoutMs = options.timeoutMs ?? DESKTOP_REQUEST_TIMEOUT;
+  await getPairKey();
   const { primaryPorts, scanPorts } = await resolveDesktopServicePorts(
     options.preferredPort,
     scanMode,
@@ -334,6 +680,16 @@ async function fetchDesktopJson<T extends DesktopBridgeResponse>(
       );
       if (result.port !== candidatePort || result.port !== firstPrimaryPort) {
         await persistDesktopServicePort(result.port);
+        recordLog(
+          'info',
+          'network',
+          `Switched desktop bridge port to ${result.port}`,
+          Date.now() - startedAt,
+        );
+      }
+      if (path === '/health') {
+        lastPortScanMode = scanMode;
+        lastPortScanDurationMs = Date.now() - startedAt;
       }
       return result;
     } catch (error) {
@@ -364,11 +720,26 @@ async function fetchDesktopJson<T extends DesktopBridgeResponse>(
 
       if (result.port !== firstPrimaryPort) {
         await persistDesktopServicePort(result.port);
+        recordLog(
+          'info',
+          'network',
+          `Discovered desktop bridge on port ${result.port} (${scanMode} scan)`,
+          Date.now() - startedAt,
+        );
+      }
+      if (path === '/health') {
+        lastPortScanMode = scanMode;
+        lastPortScanDurationMs = Date.now() - startedAt;
       }
       return result;
     } catch (error) {
       lastError = error;
     }
+  }
+
+  if (path === '/health') {
+    lastPortScanMode = scanMode;
+    lastPortScanDurationMs = Date.now() - startedAt;
   }
 
   throw lastError ?? new Error(`Failed to reach Hanabi desktop service: ${path}`);
@@ -379,7 +750,9 @@ function isSupportedUrl(url: string | undefined | null) {
 }
 
 function isLoopbackUrl(url: string) {
-  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(url);
+  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(
+    url,
+  );
 }
 
 function normalizeUrl(url: string | undefined | null) {
@@ -440,13 +813,21 @@ function inferPageFilename(url: string, title: string) {
 
 function normalizeHeaders(
   headers: Array<{ name?: string; value?: string }> | undefined,
-) {
+): { headers: HeaderRecord; totalChars: number; supportsRange: boolean } {
   const result: HeaderRecord = {};
   let totalChars = 0;
+  let supportsRange = false;
 
   for (const header of headers ?? []) {
     const name = String(header.name ?? '').trim().toLowerCase();
-    if (!name || !CAPTURED_HEADER_NAMES.has(name)) {
+    if (!name) {
+      continue;
+    }
+    if (name === 'range') {
+      supportsRange = true;
+      continue;
+    }
+    if (!CAPTURED_HEADER_NAMES.has(name)) {
       continue;
     }
 
@@ -464,7 +845,7 @@ function normalizeHeaders(
     totalChars += entryChars;
   }
 
-  return result;
+  return { headers: result, totalChars, supportsRange };
 }
 
 function pruneHeaderSnapshots(now = Date.now()) {
@@ -478,7 +859,9 @@ function pruneHeaderSnapshots(now = Date.now()) {
   }
 
   while (headerSnapshotsByUrl.size > HEADER_SNAPSHOT_LIMIT) {
-    const firstKey = headerSnapshotsByUrl.keys().next().value as string | undefined;
+    const firstKey = headerSnapshotsByUrl.keys().next().value as
+      | string
+      | undefined;
     if (!firstKey) {
       break;
     }
@@ -490,6 +873,7 @@ function rememberHeaderSnapshot(
   url: string,
   headers: HeaderRecord,
   supportsRange: boolean,
+  totalChars: number,
 ) {
   const normalizedUrl = normalizeUrl(url);
   if (!normalizedUrl) {
@@ -503,6 +887,7 @@ function rememberHeaderSnapshot(
     headers,
     capturedAt: now,
     supportsRange,
+    estimatedBytes: (normalizedUrl.length + totalChars) * 2,
   });
   pruneHeaderSnapshots(now);
 }
@@ -530,55 +915,35 @@ function resolveHeadersForUrl(url: string) {
 }
 
 async function getDisableState() {
-  const values = await browser.storage.local.get({
-    [STORAGE_KEYS.shouldDisableExtension]:
-      STORAGE_DEFAULTS[STORAGE_KEYS.shouldDisableExtension],
-  });
-
-  return values[STORAGE_KEYS.shouldDisableExtension] === true;
-}
-
-async function getAutomaticHandoffState() {
-  const values = await browser.storage.local.get({
-    [STORAGE_KEYS.enableAutomaticHandoff]:
-      STORAGE_DEFAULTS[STORAGE_KEYS.enableAutomaticHandoff],
-  });
-
-  return values[STORAGE_KEYS.enableAutomaticHandoff] !== false;
+  const settings = await getExtensionSettings();
+  return settings.shouldDisableExtension;
 }
 
 async function shouldShowNotifications() {
-  const values = await browser.storage.local.get({
-    [STORAGE_KEYS.showNotifications]:
-      STORAGE_DEFAULTS[STORAGE_KEYS.showNotifications],
-  });
-
-  return values[STORAGE_KEYS.showNotifications] !== false;
+  const settings = await getExtensionSettings();
+  return settings.showNotifications;
 }
 
 function handleRequestHeaders(details: Record<string, any>) {
+  webRequestEventsTotal++;
   const url = typeof details.url === 'string' ? details.url : '';
   if (!url || isLoopbackUrl(url)) {
+    webRequestLoopbackSkipped++;
     return;
   }
 
   const requestHeaders = details.requestHeaders as
     | Array<{ name?: string; value?: string }>
     | undefined;
-  const headers = normalizeHeaders(requestHeaders);
-  let supportsRange = false;
-  for (const header of requestHeaders ?? []) {
-    if (String(header.name ?? '').toLowerCase() === 'range') {
-      supportsRange = true;
-      break;
-    }
-  }
+  const { headers, totalChars, supportsRange } =
+    normalizeHeaders(requestHeaders);
 
   if (!supportsRange && Object.keys(headers).length === 0) {
+    webRequestFilteredOut++;
     return;
   }
 
-  rememberHeaderSnapshot(url, headers, supportsRange);
+  rememberHeaderSnapshot(url, headers, supportsRange, totalChars);
 }
 
 const onSendHeadersListener = (details: Record<string, any>) => {
@@ -599,17 +964,10 @@ async function syncHeaderCaptureListener(override?: {
     automaticHandoff === undefined ||
     connected === undefined
   ) {
-    const values = await browser.storage.local.get({
-      [STORAGE_KEYS.shouldDisableExtension]:
-        STORAGE_DEFAULTS[STORAGE_KEYS.shouldDisableExtension],
-      [STORAGE_KEYS.enableAutomaticHandoff]:
-        STORAGE_DEFAULTS[STORAGE_KEYS.enableAutomaticHandoff],
-      [STORAGE_KEYS.isConnected]: STORAGE_DEFAULTS[STORAGE_KEYS.isConnected],
-    });
-
-    disabled ??= values[STORAGE_KEYS.shouldDisableExtension] === true;
-    automaticHandoff ??= values[STORAGE_KEYS.enableAutomaticHandoff] !== false;
-    connected ??= values[STORAGE_KEYS.isConnected] === true;
+    const settings = await getExtensionSettings();
+    disabled ??= settings.shouldDisableExtension;
+    automaticHandoff ??= settings.enableAutomaticHandoff;
+    connected ??= settings.isConnected;
   }
 
   const shouldEnable = !disabled && automaticHandoff && connected;
@@ -627,8 +985,17 @@ async function syncHeaderCaptureListener(override?: {
         getOnSendHeadersExtraInfoSpec(),
       );
       headerCaptureEnabled = true;
+      recordLog(
+        'info',
+        'webRequest',
+        'Attached scoped onSendHeaders listener (main_frame/sub_frame/object)',
+      );
     } catch (error) {
-      console.warn('Failed to attach webRequest listener', error);
+      recordLog(
+        'error',
+        'webRequest',
+        `Failed to attach onSendHeaders: ${String(error)}`,
+      );
     }
   } else {
     try {
@@ -640,20 +1007,21 @@ async function syncHeaderCaptureListener(override?: {
     } catch (error) {
       console.warn('Failed to detach webRequest listener', error);
     }
+    const cleared = headerSnapshotsByUrl.size;
     headerCaptureEnabled = false;
     headerSnapshotsByUrl.clear();
+    recordLog(
+      'info',
+      'webRequest',
+      `Detached onSendHeaders listener for idle savings (cleared ${cleared} cached entries)`,
+    );
   }
 }
 
 async function syncConnectionBadge() {
-  const values = await browser.storage.local.get({
-    [STORAGE_KEYS.isConnected]: STORAGE_DEFAULTS[STORAGE_KEYS.isConnected],
-    [STORAGE_KEYS.showConnectionBadge]:
-      STORAGE_DEFAULTS[STORAGE_KEYS.showConnectionBadge],
-  });
-
-  const showBadge = values[STORAGE_KEYS.showConnectionBadge] !== false;
-  const connected = values[STORAGE_KEYS.isConnected] === true;
+  const settings = await getExtensionSettings();
+  const showBadge = settings.showConnectionBadge;
+  const connected = settings.isConnected;
   const badgeKey = `${showBadge}:${connected}`;
   if (lastAppliedBadgeKey === badgeKey) {
     return;
@@ -678,6 +1046,13 @@ async function updateConnectionStatus(connected: boolean) {
   }
 
   lastPersistedConnectionStatus = connected;
+  settingsVersion++;
+  if (cachedSettings) {
+    cachedSettings = {
+      ...cachedSettings,
+      isConnected: connected,
+    };
+  }
   await browser.storage.local.set({
     [STORAGE_KEYS.isConnected]: connected,
   });
@@ -691,6 +1066,13 @@ async function persistPopupLocale(locale: string | undefined) {
   }
 
   lastPersistedPopupLocale = locale;
+  settingsVersion++;
+  if (cachedSettings) {
+    cachedSettings = {
+      ...cachedSettings,
+      popupLocale: locale,
+    };
+  }
   await browser.storage.local.set({
     [STORAGE_KEYS.popupLocale]: locale,
   });
@@ -731,7 +1113,8 @@ function getDeviceInfo() {
 }
 
 async function sendDesktopHeartbeat(preferredPort?: number) {
-  return fetchDesktopJson<HeartbeatResponse>(
+  const logsToPush = collectLogsForPush(false);
+  const result = await fetchDesktopJson<HeartbeatResponse>(
     '/stats/heartbeat',
     {
       method: 'POST',
@@ -740,6 +1123,8 @@ async function sendDesktopHeartbeat(preferredPort?: number) {
         session_id: sessionId,
         device_fingerprint: `${browserKind}:${browser.runtime.id}`,
         device_info: getDeviceInfo(),
+        telemetry: getTelemetrySnapshot(),
+        logs: logsToPush,
       }),
     },
     {
@@ -748,9 +1133,99 @@ async function sendDesktopHeartbeat(preferredPort?: number) {
       timeoutMs: DESKTOP_REQUEST_TIMEOUT,
     },
   );
+  markLogsPushed(logsToPush);
+  return result;
 }
 
-async function maybeSendDesktopHeartbeat(preferredPort?: number, force = false) {
+async function performTelemetryPushOnce(includeAllLogs: boolean) {
+  const logsToPush = collectLogsForPush(includeAllLogs);
+  try {
+    await fetchDesktopJson<HeartbeatResponse>(
+      '/extension/telemetry',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          session_id: sessionId,
+          device_fingerprint: `${browserKind}:${browser.runtime.id}`,
+          device_info: getDeviceInfo(),
+          telemetry: getTelemetrySnapshot(),
+          logs: logsToPush,
+        }),
+      },
+      {
+        portScan: 'primary',
+        timeoutMs: DESKTOP_REQUEST_TIMEOUT,
+      },
+    );
+    markLogsPushed(logsToPush);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function scheduleTelemetryPush(includeAllLogs = false) {
+  if (includeAllLogs) {
+    telemetryPushPendingIncludeAll = true;
+  }
+  if (telemetryPushInFlight) {
+    telemetryPushPending = true;
+    return;
+  }
+  if (telemetryPushTimer !== null) {
+    return;
+  }
+  telemetryPushTimer = setTimeout(() => {
+    telemetryPushTimer = null;
+    const nextIncludeAll = telemetryPushPendingIncludeAll;
+    telemetryPushPendingIncludeAll = false;
+    void pushTelemetryToDesktop(nextIncludeAll);
+  }, TELEMETRY_PUSH_COALESCE_MS);
+}
+
+async function pushTelemetryToDesktop(includeAllLogs = false): Promise<boolean> {
+  if (includeAllLogs) {
+    telemetryPushPendingIncludeAll = true;
+  }
+
+  if (telemetryPushInFlight) {
+    telemetryPushPending = true;
+    const currentResult = await telemetryPushInFlight;
+    if (!includeAllLogs) {
+      return currentResult;
+    }
+    if (telemetryPushInFlight) {
+      return telemetryPushInFlight;
+    }
+  }
+
+  if (telemetryPushTimer !== null) {
+    clearTimeout(telemetryPushTimer);
+    telemetryPushTimer = null;
+  }
+
+  const shouldIncludeAll = includeAllLogs || telemetryPushPendingIncludeAll;
+  telemetryPushPending = false;
+  telemetryPushPendingIncludeAll = false;
+
+  const task = performTelemetryPushOnce(shouldIncludeAll).finally(() => {
+    telemetryPushInFlight = null;
+    if (telemetryPushPending || telemetryPushPendingIncludeAll) {
+      const followUpIncludeAll = telemetryPushPendingIncludeAll;
+      telemetryPushPending = false;
+      telemetryPushPendingIncludeAll = false;
+      scheduleTelemetryPush(followUpIncludeAll);
+    }
+  });
+  telemetryPushInFlight = task;
+  return task;
+}
+
+async function maybeSendDesktopHeartbeat(
+  preferredPort?: number,
+  force = false,
+) {
   const now = Date.now();
   if (!force && now - lastHeartbeatAt < HEARTBEAT_MIN_INTERVAL) {
     return;
@@ -762,9 +1237,13 @@ async function maybeSendDesktopHeartbeat(preferredPort?: number, force = false) 
 
 async function checkConnection(options: ConnectionCheckOptions = {}) {
   const now = Date.now();
-  const cacheTtl = lastConnectionCheck?.connected
+  const baseCacheTtl = lastConnectionCheck?.connected
     ? CONNECTED_CHECK_CACHE_TTL
     : DISCONNECTED_CHECK_CACHE_TTL;
+  const cacheTtl =
+    options.maxAgeMs !== undefined
+      ? Math.min(baseCacheTtl, Math.max(0, options.maxAgeMs))
+      : baseCacheTtl;
   if (
     !options.force &&
     lastConnectionCheck &&
@@ -773,14 +1252,23 @@ async function checkConnection(options: ConnectionCheckOptions = {}) {
     return lastConnectionCheck.connected;
   }
 
-  if (connectionCheckPromise) {
-    return connectionCheckPromise;
-  }
-
   const portScan = options.portScan ?? 'primary';
 
+  while (connectionCheckPromise) {
+    const inFlightMode = connectionCheckScanMode;
+    const inFlightResult = await connectionCheckPromise;
+    if (
+      inFlightResult ||
+      PORT_SCAN_RANK[portScan] <= PORT_SCAN_RANK[inFlightMode]
+    ) {
+      return inFlightResult;
+    }
+  }
+
+  connectionCheckScanMode = portScan;
   connectionCheckPromise = (async () => {
     const checkedAt = Date.now();
+    healthChecksTotal++;
 
     try {
       const { data, port } = await fetchDesktopJson<DesktopHealthResponse>(
@@ -791,10 +1279,23 @@ async function checkConnection(options: ConnectionCheckOptions = {}) {
           timeoutMs: DESKTOP_HEALTH_REQUEST_TIMEOUT,
         },
       );
+      const elapsed = Date.now() - checkedAt;
+      lastHealthLatencyMs = elapsed;
+      healthLatencySumMs += elapsed;
+      healthLatencySamples++;
+
       const connected = data.status === 'ok';
       lastConnectionCheck = { checkedAt, connected };
       if (connected) {
         rememberDesktopHandoffPolicy(data);
+        if (elapsed > 250) {
+          recordLog(
+            'warn',
+            'network',
+            `Slow bridge health check on port ${port} (${portScan})`,
+            elapsed,
+          );
+        }
       }
       if (connected && options.sendHeartbeat) {
         await maybeSendDesktopHeartbeat(port);
@@ -803,33 +1304,64 @@ async function checkConnection(options: ConnectionCheckOptions = {}) {
       await persistPopupLocale(data.locale);
       return connected;
     } catch {
+      const elapsed = Date.now() - checkedAt;
+      healthChecksFailed++;
+      lastHealthLatencyMs = elapsed;
+      if (lastPersistedConnectionStatus !== false) {
+        recordLog(
+          'warn',
+          'network',
+          `Desktop bridge unreachable (${portScan} scan)`,
+          elapsed,
+        );
+      }
       lastConnectionCheck = { checkedAt, connected: false };
       await updateConnectionStatus(false);
       return false;
     } finally {
       connectionCheckPromise = null;
+      connectionCheckScanMode = 'primary';
     }
   })();
 
   return connectionCheckPromise;
 }
 
-async function getConnectionSnapshot() {
+async function getConnectionSnapshot(
+  options: { force?: boolean; portScan?: PortScanMode } = {},
+) {
+  const force = options.force === true;
+  const portScan: PortScanMode =
+    options.portScan === 'full' ||
+    options.portScan === 'nearby' ||
+    options.portScan === 'primary'
+      ? options.portScan
+      : force
+        ? 'full'
+        : 'primary';
   const connected = await checkConnection({
-    force: true,
-    portScan: 'full',
+    force,
+    portScan,
   }).catch(() => false);
-  const desktopServicePort = await getStoredDesktopServicePort();
-  const values = await browser.storage.local.get({
-    [STORAGE_KEYS.popupLocale]: STORAGE_DEFAULTS[STORAGE_KEYS.popupLocale],
-  });
+  const settings = await getExtensionSettings();
   return {
     status: connected ? 'connected' : 'disconnected',
-    apiPort: desktopServicePort,
-    locale: String(values[STORAGE_KEYS.popupLocale] ?? 'en'),
+    apiPort: settings.desktopServicePort,
+    locale: settings.popupLocale,
     browserDownloadHandlingMode: lastDesktopHandoffPolicy.mode,
     browserDownloadSmallFileThreshold:
       lastDesktopHandoffPolicy.smallFileThreshold,
+    telemetry: getTelemetrySnapshot(),
+  };
+}
+
+async function getDiagnosticsSnapshot() {
+  const desktopServicePort = await getStoredDesktopServicePort();
+  return {
+    connected: lastPersistedConnectionStatus === true,
+    apiPort: desktopServicePort,
+    telemetry: getTelemetrySnapshot(),
+    logs: [...recentLogs].reverse(),
   };
 }
 
@@ -846,7 +1378,11 @@ async function createNotification(message: string) {
     if (duplicateUntil && duplicateUntil > now) {
       return;
     }
-    recentNotifications.set(cacheKey, now + NOTIFICATION_DEDUP_TTL);
+    rememberRecentEntry(
+      recentNotifications,
+      cacheKey,
+      now + NOTIFICATION_DEDUP_TTL,
+    );
   }
 
   try {
@@ -952,6 +1488,31 @@ function attachDownloadMetadata(
   return payload;
 }
 
+async function withDesktopHandoffSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (activeDesktopHandoffs >= MAX_CONCURRENT_DESKTOP_HANDOFFS) {
+    await new Promise<void>((resolve) => {
+      pendingDesktopHandoffResolvers.push(resolve);
+    });
+  } else {
+    activeDesktopHandoffs++;
+  }
+
+  try {
+    return await task();
+  } finally {
+    if (pendingDesktopHandoffHead < pendingDesktopHandoffResolvers.length) {
+      const next = pendingDesktopHandoffResolvers[pendingDesktopHandoffHead++];
+      if (pendingDesktopHandoffHead === pendingDesktopHandoffResolvers.length) {
+        pendingDesktopHandoffResolvers.length = 0;
+        pendingDesktopHandoffHead = 0;
+      }
+      next?.();
+    } else {
+      activeDesktopHandoffs--;
+    }
+  }
+}
+
 async function sendDownloadToHanabi(
   payload: DownloadPayload,
   options: { notifyOnSuccess?: boolean; skipConnectionCheck?: boolean } = {},
@@ -962,61 +1523,76 @@ async function sendDownloadToHanabi(
   if (!options.skipConnectionCheck) {
     const connected = await checkConnection({ portScan: 'primary' });
     if (!connected) {
+      handoffsFailed++;
+      recordLog('warn', 'download', `Handoff aborted (offline): ${payload.filename}`);
       await createNotification('Hanabi desktop client is disconnected.');
       return { success: false, error: 'disconnected' };
     }
   }
 
-  try {
-    const { data } = await fetchDesktopJson<
-      DesktopBridgeResponse & {
-        success?: boolean;
-        error?: string;
-      }
-    >(
-      '/download/add',
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
+  return withDesktopHandoffSlot(async () => {
+    const startedAt = Date.now();
+    try {
+      const { data } = await fetchDesktopJson<
+        DesktopBridgeResponse & {
+          success?: boolean;
+          error?: string;
+        }
+      >(
+        '/download/add',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ...payload, request_id: crypto.randomUUID() }),
         },
-        body: JSON.stringify(payload),
-      },
-      {
-        portScan: 'primary',
-        timeoutMs: DESKTOP_REQUEST_TIMEOUT,
-      },
-    );
-    if (data.success) {
-      // Suppress success toast to avoid duplicate Windows notifications
-      // under repeated browser download event emissions.
-      return { success: true };
-    }
+        {
+          portScan: 'primary',
+          timeoutMs: DESKTOP_REQUEST_TIMEOUT,
+        },
+      );
+      const elapsed = Date.now() - startedAt;
+      if (data.success) {
+        handoffsSucceeded++;
+        recordLog('info', 'download', `Handed off: ${payload.filename}`, elapsed);
+        scheduleTelemetryPush(false);
+        return { success: true };
+      }
 
-    await createNotification(
-      `Failed to add download: ${data.error ?? 'Unknown error'}`,
-    );
-    return { success: false, error: data.error ?? 'unknown_error' };
-  } catch (error) {
-    await createNotification(`Error sending download: ${String(error)}`);
-    return { success: false, error: String(error) };
-  }
+      handoffsFailed++;
+      recordLog(
+        'error',
+        'download',
+        `Desktop rejected ${payload.filename}: ${data.error ?? 'Unknown error'}`,
+        elapsed,
+      );
+      await createNotification(
+        `Failed to add download: ${data.error ?? 'Unknown error'}`,
+      );
+      return { success: false, error: data.error ?? 'unknown_error' };
+    } catch (error) {
+      lastConnectionCheck = null;
+      handoffsFailed++;
+      recordLog(
+        'error',
+        'download',
+        `Failed sending ${payload.filename}: ${String(error)}`,
+        Date.now() - startedAt,
+      );
+      await createNotification(`Error sending download: ${String(error)}`);
+      return { success: false, error: String(error) };
+    }
+  });
 }
 
-function shouldHandleAutomaticDownload(
+function isEligibleAutomaticDownloadCandidate(
   downloadItem: Record<string, any>,
-  disabled: boolean,
-  connected: boolean,
-  automaticHandoffEnabled: boolean,
 ) {
-  const downloadUrl = String(downloadItem.finalUrl || downloadItem.url || '');
-
-  if (
-    disabled ||
-    !connected ||
-    !automaticHandoffEnabled ||
-    !isSupportedUrl(downloadUrl)
-  ) {
+  const downloadUrl = String(
+    downloadItem.finalUrl || downloadItem.url || '',
+  ).trim();
+  if (!isSupportedUrl(downloadUrl)) {
     return false;
   }
 
@@ -1044,6 +1620,19 @@ async function handoffAutomaticDownload(
   downloadItem: Record<string, any>,
   options: { eraseFromHistory?: boolean } = {},
 ) {
+  // Fast synchronous filter before any dedup, storage read, or health probe.
+  if (!isEligibleAutomaticDownloadCandidate(downloadItem)) {
+    return;
+  }
+
+  if (
+    cachedSettings &&
+    (cachedSettings.shouldDisableExtension ||
+      !cachedSettings.enableAutomaticHandoff)
+  ) {
+    return;
+  }
+
   const now = Date.now();
   pruneRecentEntries(recentAutomaticHandoffs, now);
   pruneRecentEntries(recentAutomaticDownloadIds, now);
@@ -1054,7 +1643,11 @@ async function handoffAutomaticDownload(
     if (duplicateIdUntil && duplicateIdUntil > now) {
       return;
     }
-    recentAutomaticDownloadIds.set(downloadId, now + AUTO_HANDOFF_ID_DEDUP_TTL);
+    rememberRecentEntry(
+      recentAutomaticDownloadIds,
+      downloadId,
+      now + AUTO_HANDOFF_ID_DEDUP_TTL,
+    );
   }
 
   const handoffSignature = buildAutomaticHandoffSignature(downloadItem);
@@ -1062,34 +1655,35 @@ async function handoffAutomaticDownload(
   if (duplicateUntil && duplicateUntil > now) {
     return;
   }
-  recentAutomaticHandoffs.set(handoffSignature, now + AUTO_HANDOFF_DEDUP_TTL);
+  rememberRecentEntry(
+    recentAutomaticHandoffs,
+    handoffSignature,
+    now + AUTO_HANDOFF_DEDUP_TTL,
+  );
 
-  const disabled = await getDisableState();
-  if (disabled) {
-    return;
-  }
-
-  const automaticHandoffEnabled = await getAutomaticHandoffState();
-  if (!automaticHandoffEnabled) {
+  const settings = await getExtensionSettings();
+  if (settings.shouldDisableExtension || !settings.enableAutomaticHandoff) {
     return;
   }
 
   const connected = await checkConnection({
-    force: lastConnectionCheck?.connected === true,
     portScan: 'primary',
+    maxAgeMs:
+      lastConnectionCheck?.connected === true
+        ? AUTO_HANDOFF_CONNECTED_RECHECK_TTL
+        : undefined,
   });
-  if (
-    !shouldHandleAutomaticDownload(
-      downloadItem,
-      disabled,
-      connected,
-      automaticHandoffEnabled,
-    )
-  ) {
+  if (!connected) {
     return;
   }
 
   if (shouldLetBrowserKeepDownload(downloadItem, lastDesktopHandoffPolicy)) {
+    handoffsSkippedSmallFile++;
+    recordLog(
+      'info',
+      'download',
+      `Kept in browser by policy: ${basename(downloadItem.filename) || 'file'}`,
+    );
     return;
   }
 
@@ -1118,22 +1712,7 @@ async function handoffAutomaticDownload(
     }
   }
 
-  try {
-    await browser.downloads.cancel(downloadItem.id);
-  } catch (error) {
-    console.warn('Download cancellation failed', error);
-    return;
-  }
-
-  if (options.eraseFromHistory) {
-    try {
-      await browser.downloads.erase({ id: downloadItem.id });
-    } catch (error) {
-      console.warn('Failed to erase browser download history item', error);
-    }
-  }
-
-  await sendDownloadToHanabi(
+  const accepted = await sendDownloadToHanabi(
     attachDownloadMetadata(
       buildPayloadFromHeaders(
         downloadUrl,
@@ -1145,6 +1724,25 @@ async function handoffAutomaticDownload(
     ),
     { skipConnectionCheck: true },
   );
+  if (!accepted.success) return;
+  try {
+    await browser.downloads.cancel(downloadItem.id);
+  } catch (error) {
+    recordLog(
+      'warn',
+      'download',
+      `Browser download cancel failed for ${filename}: ${String(error)}`,
+    );
+    return;
+  }
+
+  if (options.eraseFromHistory) {
+    try {
+      await browser.downloads.erase({ id: downloadItem.id });
+    } catch (error) {
+      console.warn('Failed to erase browser download history item', error);
+    }
+  }
 }
 
 async function buildContextPayload(
@@ -1210,6 +1808,7 @@ async function handleContextMenuAction(
     return;
   }
 
+  contextMenuDownloads++;
   await sendDownloadToHanabi(payload, { notifyOnSuccess: true });
 }
 
@@ -1260,14 +1859,11 @@ async function removeContextMenus() {
 }
 
 async function syncContextMenusNow() {
-  const values = await browser.storage.local.get({
-    [STORAGE_KEYS.enableContextMenus]:
-      STORAGE_DEFAULTS[STORAGE_KEYS.enableContextMenus],
-  });
+  const settings = await getExtensionSettings();
 
   await removeContextMenus();
 
-  if (values[STORAGE_KEYS.enableContextMenus] === false) {
+  if (!settings.enableContextMenus) {
     return;
   }
 
@@ -1304,23 +1900,16 @@ async function ensureHeartbeatAlarm() {
  * Never rebuilds context menus or runs blocking port scans.
  */
 async function hydrateServiceWorker() {
-  const values = await browser.storage.local.get({
-    [STORAGE_KEYS.isConnected]: STORAGE_DEFAULTS[STORAGE_KEYS.isConnected],
-    [STORAGE_KEYS.popupLocale]: STORAGE_DEFAULTS[STORAGE_KEYS.popupLocale],
-    [STORAGE_KEYS.shouldDisableExtension]:
-      STORAGE_DEFAULTS[STORAGE_KEYS.shouldDisableExtension],
-    [STORAGE_KEYS.enableAutomaticHandoff]:
-      STORAGE_DEFAULTS[STORAGE_KEYS.enableAutomaticHandoff],
-  });
+  const startedAt = Date.now();
+  await incrementPersistentWakeCount();
 
-  const connected = values[STORAGE_KEYS.isConnected] === true;
-  const disabled = values[STORAGE_KEYS.shouldDisableExtension] === true;
-  const automaticHandoff = values[STORAGE_KEYS.enableAutomaticHandoff] !== false;
+  const settings = await getExtensionSettings();
+  const connected = settings.isConnected;
+  const disabled = settings.shouldDisableExtension;
+  const automaticHandoff = settings.enableAutomaticHandoff;
 
   lastPersistedConnectionStatus = connected;
-  lastPersistedPopupLocale = String(
-    values[STORAGE_KEYS.popupLocale] ?? STORAGE_DEFAULTS[STORAGE_KEYS.popupLocale],
-  );
+  lastPersistedPopupLocale = settings.popupLocale;
 
   await syncHeaderCaptureListener({
     disabled,
@@ -1328,6 +1917,14 @@ async function hydrateServiceWorker() {
     connected,
   });
   await ensureHeartbeatAlarm();
+
+  lastHydrateDurationMs = Date.now() - startedAt;
+  recordLog(
+    'info',
+    'sw',
+    `Hydrated service worker (wake #${swWakeCount}, connected=${connected})`,
+    lastHydrateDurationMs,
+  );
 }
 
 function scheduleHydrate() {
@@ -1346,6 +1943,7 @@ function scheduleHydrate() {
  * Full initialization run only on extension install/update or browser startup.
  */
 async function initializeExtension() {
+  const startedAt = Date.now();
   const state = await browser.storage.local.get(STORAGE_DEFAULTS);
   const pendingDefaults: Record<string, boolean | string | number> = {};
 
@@ -1359,25 +1957,41 @@ async function initializeExtension() {
     await browser.storage.local.set(pendingDefaults);
   }
 
-  lastPersistedConnectionStatus = state[STORAGE_KEYS.isConnected] === true;
-  lastPersistedPopupLocale = String(
-    state[STORAGE_KEYS.popupLocale] ?? STORAGE_DEFAULTS[STORAGE_KEYS.popupLocale],
-  );
+  settingsVersion++;
+  cachedSettings = normalizeExtensionSettings({
+    ...state,
+    ...pendingDefaults,
+  });
+
+  lastPersistedConnectionStatus = cachedSettings.isConnected;
+  lastPersistedPopupLocale = cachedSettings.popupLocale;
 
   await scheduleContextMenuSync();
   await ensureHeartbeatAlarm();
   await syncConnectionBadge();
 
-  if (state[STORAGE_KEYS.shouldDisableExtension] === true) {
+  if (cachedSettings.shouldDisableExtension) {
     await syncHeaderCaptureListener({ disabled: true });
+    recordLog(
+      'info',
+      'sw',
+      'Extension initialized in disabled mode',
+      Date.now() - startedAt,
+    );
     return;
   }
 
-  await checkConnection({
+  const connected = await checkConnection({
     force: true,
     sendHeartbeat: true,
     portScan: 'nearby',
   });
+  recordLog(
+    'info',
+    'sw',
+    `Extension initialized (connected=${connected})`,
+    Date.now() - startedAt,
+  );
 }
 
 function scheduleInitialize() {
@@ -1410,11 +2024,18 @@ export default defineBackground(() => {
         await syncHeaderCaptureListener({ disabled: true });
         return;
       }
-      await checkConnection({
+      const startedAt = Date.now();
+      const connected = await checkConnection({
         force: true,
         sendHeartbeat: true,
         portScan: 'primary',
       });
+      recordLog(
+        'info',
+        'alarm',
+        `Heartbeat alarm tick (connected=${connected})`,
+        Date.now() - startedAt,
+      );
     })();
   });
 
@@ -1448,7 +2069,29 @@ export default defineBackground(() => {
 
     const action = (message as { action?: string }).action;
     if (action === 'checkConnection') {
-      return getConnectionSnapshot();
+      const payload = message as {
+        force?: boolean;
+        portScan?: PortScanMode;
+      };
+      return getConnectionSnapshot({
+        force: payload.force === true,
+        portScan: payload.portScan,
+      });
+    }
+    if (action === 'getDiagnostics') {
+      return getDiagnosticsSnapshot();
+    }
+    if (action === 'syncDiagnostics') {
+      return (async () => {
+        const synced = await pushTelemetryToDesktop(true);
+        const snapshot = await getDiagnosticsSnapshot();
+        return { synced, ...snapshot };
+      })();
+    }
+    if (action === 'clearLogs') {
+      recentLogs.length = 0;
+      lastPushedLogId = nextLogId - 1;
+      return Promise.resolve({ success: true });
     }
 
     return false;
@@ -1458,6 +2101,13 @@ export default defineBackground(() => {
     if (areaName !== 'local') {
       return;
     }
+
+    if ('bridgePairKey' in changes) {
+      pairKeyPromise = undefined;
+      lastConnectionCheck = null;
+      void checkConnection({ force: true, portScan: 'primary' });
+    }
+    applySettingsChanges(changes);
 
     if (STORAGE_KEYS.enableContextMenus in changes) {
       void scheduleContextMenuSync();

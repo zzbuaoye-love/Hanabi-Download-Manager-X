@@ -22,7 +22,9 @@ export default defineConfig({
     name: EXTENSION_MANIFEST_NAME,
     description: EXTENSION_DESCRIPTION,
     version: extensionVersion,
+    ...(browser === 'firefox' ? {} : { key: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAq1MqSjvgcHg4La3/kP4KmnGl4M6jBaBEVhxh8u1IElEfurMbvO6g70TWpDL4sFsh8ftQPvRlfIG0nUC+8Ml/dqriXT6P1ZEoK0bFyoTtIgb+P+Nn0SGdSYKc9Kk5q+AOqQYwEcPuZUL1zl0QL7qsOiZtXj/dnk9tf5EE8ekrRvI15cx97OnE/zElC2i14v/HB91h9T1oswucoLt972EL+jcN5WuezlGVyRUB8PNbpPB1RfZ8Hg8LW+umslC/Zuh1HnkER6p+udlB5ErZb8XPVqhBgKifL8oewC3B4e+kGdHBzketyis3mshnPMZlPUsNZyA7AMIaIr3fKH6eQveUwQIDAQAB' }),
     permissions: [
+      'nativeMessaging',
       'alarms',
       'contextMenus',
       'cookies',
@@ -51,7 +53,7 @@ export default defineConfig({
       browser === 'firefox'
         ? {
             gecko: {
-              id: 'hanabi-download-manager-x@buaozze.dev',
+              id: 'hanabi-download-manager-x@zzbuaoye.dev',
               strict_min_version: FIREFOX_MIN_VERSION,
               data_collection_permissions: {
                 required: ['authenticationInfo', 'websiteActivity'],

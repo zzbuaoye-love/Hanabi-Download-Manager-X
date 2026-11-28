@@ -5,6 +5,7 @@ import {
 } from '@/lib/extension-meta';
 
 export type PortMode = 'auto' | 'manual' | 'fixed';
+export type ColorSchemePreference = 'system' | 'dark' | 'light';
 export type BrowserDownloadHandlingMode =
   | 'smart'
   | 'always_ask'
@@ -23,6 +24,7 @@ export const STORAGE_KEYS = {
   showConnectionBadge: 'showConnectionBadge',
   desktopServicePort: 'desktopServicePort',
   portMode: 'portMode',
+  colorScheme: 'colorScheme',
 } as const;
 
 export const STORAGE_DEFAULTS = {
@@ -35,11 +37,17 @@ export const STORAGE_DEFAULTS = {
   [STORAGE_KEYS.showConnectionBadge]: true,
   [STORAGE_KEYS.desktopServicePort]: DEFAULT_DESKTOP_SERVICE_PORT,
   [STORAGE_KEYS.portMode]: 'auto' as PortMode,
+  [STORAGE_KEYS.colorScheme]: 'system' as ColorSchemePreference,
 } as const;
 
 export function normalizePortMode(value: unknown): PortMode {
   if (value === 'manual' || value === 'fixed') return value;
   return 'auto';
+}
+
+export function normalizeColorScheme(value: unknown): ColorSchemePreference {
+  if (value === 'dark' || value === 'light') return value;
+  return 'system';
 }
 
 export function normalizeBrowserDownloadHandlingMode(
@@ -71,5 +79,6 @@ export async function readPopupStorageState() {
       values[STORAGE_KEYS.desktopServicePort],
     ),
     portMode: normalizePortMode(values[STORAGE_KEYS.portMode]),
+    colorScheme: normalizeColorScheme(values[STORAGE_KEYS.colorScheme]),
   };
 }

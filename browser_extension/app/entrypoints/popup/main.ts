@@ -11,12 +11,49 @@ import {
 } from '@/lib/i18n';
 import {
   type BrowserDownloadHandlingMode,
+  type ColorSchemePreference,
   type PortMode,
   normalizeBrowserDownloadHandlingMode,
   readPopupStorageState,
   STORAGE_KEYS,
 } from '@/lib/storage';
 import './style.css';
+
+type PopupView = 'overview' | 'monitor' | 'settings';
+
+type TelemetrySnapshot = {
+  swStartedAt: number;
+  swUptimeMs: number;
+  swWakeCount: number;
+  lastHydrateDurationMs: number;
+  webRequestAttached: boolean;
+  webRequestEventsTotal: number;
+  webRequestLoopbackSkipped: number;
+  webRequestFilteredOut: number;
+  headerCacheSize: number;
+  headerCacheLimit: number;
+  headerCacheEstimatedBytes: number;
+  healthChecksTotal: number;
+  healthChecksFailed: number;
+  lastHealthLatencyMs: number;
+  avgHealthLatencyMs: number;
+  lastPortScanMode: string;
+  lastPortScanDurationMs: number;
+  totalPortsProbed: number;
+  handoffsSucceeded: number;
+  handoffsFailed: number;
+  handoffsSkippedSmallFile: number;
+  contextMenuDownloads: number;
+};
+
+type LogEntry = {
+  id: number;
+  ts: number;
+  level: 'info' | 'warn' | 'error';
+  category: string;
+  message: string;
+  durationMs?: number;
+};
 
 type PopupState = {
   isConnected: boolean;
@@ -27,13 +64,16 @@ type PopupState = {
   showConnectionBadge: boolean;
   desktopServicePort: number;
   portMode: PortMode;
+  colorScheme: ColorSchemePreference;
   locale: string;
   browserDownloadHandlingMode: BrowserDownloadHandlingMode;
   browserDownloadSmallFileThreshold: number;
   refreshing: boolean;
+  syncingDiagnostics: boolean;
+  diagnosticsSynced: boolean;
+  telemetry: TelemetrySnapshot | null;
+  logs: LogEntry[];
 };
-
-type PopupView = 'main' | 'settings';
 
 type ConnectionCheckResponse = {
   status?: 'connected' | 'disconnected';
@@ -41,22 +81,30 @@ type ConnectionCheckResponse = {
   locale?: string;
   browserDownloadHandlingMode?: string;
   browserDownloadSmallFileThreshold?: number;
+  telemetry?: TelemetrySnapshot;
+};
+
+type DiagnosticsResponse = {
+  synced?: boolean;
+  connected?: boolean;
+  apiPort?: number;
+  telemetry?: TelemetrySnapshot;
+  logs?: LogEntry[];
 };
 
 type Child = Node | string | null | undefined;
 
 const rootCandidate = document.getElementById('root');
-
 if (!(rootCandidate instanceof HTMLElement)) {
   throw new Error('Popup root element was not found.');
 }
-
 const rootElement: HTMLElement = rootCandidate;
 
 const browserLabel = getBrowserLabel();
 const firefox = isFirefoxBrowser();
+const systemDarkQuery = window.matchMedia('(prefers-color-scheme: dark)');
 
-let view: PopupView = 'main';
+let view: PopupView = 'overview';
 let portInputValue = String(DEFAULT_DESKTOP_SERVICE_PORT);
 let state: PopupState = {
   isConnected: false,
@@ -67,11 +115,80 @@ let state: PopupState = {
   showConnectionBadge: true,
   desktopServicePort: DEFAULT_DESKTOP_SERVICE_PORT,
   portMode: 'auto',
+  colorScheme: 'system',
   locale: getFallbackPopupLocale(),
   browserDownloadHandlingMode: 'smart',
   browserDownloadSmallFileThreshold: 8 * 1024 * 1024,
   refreshing: false,
+  syncingDiagnostics: false,
+  diagnosticsSynced: false,
+  telemetry: null,
+  logs: [],
 };
+
+// Crisp Miuix / HyperOS rounded-stroke SVG icons (24x24 viewBox, 1.9px stroke).
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ICON_STROKES: Record<string, string[]> = {
+  refresh: [
+    'M20 11a8 8 0 0 0-14.3-4.9L4 8',
+    'M4 4v4h4',
+    'M4 13a8 8 0 0 0 14.3 4.9L20 16',
+    'M20 20v-4h-4',
+  ],
+  home: [
+    'M4 10.5 12 4l8 6.5V19a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 19v-8.5Z',
+    'M9.5 20.5V14h5v6.5',
+  ],
+  pulse: [
+    'M3 12h4l2.2-6 3.6 12 2.2-6H21',
+  ],
+  settings: [
+    'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z',
+    'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z',
+  ],
+  cloud: [
+    'M7 18h10a4 4 0 0 0 .7-7.94A5.5 5.5 0 0 0 7.1 8.5 4.25 4.25 0 0 0 7 18Z',
+  ],
+  power: [
+    'M12 3v8',
+    'M7.05 6.45a7.5 7.5 0 1 0 9.9 0',
+  ],
+  chevronRight: [
+    'm9 6 6 6-6 6',
+  ],
+  upload: [
+    'M12 16V4',
+    'm7 9 5-5 5 5',
+    'M5 20h14',
+  ],
+  trash: [
+    'M4 7h16',
+    'M9 7V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V7',
+    'M6 7l1 12.5A1.5 1.5 0 0 0 8.5 21h7a1.5 1.5 0 0 0 1.5-1.5L18 7',
+  ],
+};
+
+function createIcon(name: keyof typeof ICON_STROKES, size = 16, className = '') {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '1.9');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  if (className) {
+    svg.setAttribute('class', className);
+  }
+  for (const d of ICON_STROKES[name] ?? []) {
+    const path = document.createElementNS(SVG_NS, 'path');
+    path.setAttribute('d', d);
+    svg.appendChild(path);
+  }
+  return svg;
+}
 
 function classNames(...tokens: Array<string | false | null | undefined>) {
   return tokens.filter(Boolean).join(' ');
@@ -79,81 +196,36 @@ function classNames(...tokens: Array<string | false | null | undefined>) {
 
 function appendChildren(parent: Node, children: Child[]) {
   for (const child of children) {
-    if (child === null || child === undefined) {
-      continue;
-    }
-
+    if (child === null || child === undefined) continue;
     parent.appendChild(
       typeof child === 'string' ? document.createTextNode(child) : child,
     );
   }
-
   return parent;
 }
 
-function createElement<K extends keyof HTMLElementTagNameMap>(
-  tagName: K,
+function createEl<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
   className?: string,
   children: Child[] = [],
 ) {
-  const element = document.createElement(tagName);
-  if (className) {
-    element.className = className;
-  }
-
-  appendChildren(element, children);
-  return element;
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  appendChildren(el, children);
+  return el;
 }
 
-function createText(tagName: 'p' | 'h1' | 'span' | 'button', className: string, text: string) {
-  const element = createElement(tagName, className);
-  element.textContent = text;
-  return element;
+function createText(
+  tag: 'p' | 'span' | 'button',
+  className: string,
+  text: string,
+) {
+  const el = createEl(tag, className);
+  el.textContent = text;
+  return el;
 }
 
-function createSymbol(text: string, className: string, color?: string) {
-  const element = createElement('span', className);
-  element.setAttribute('aria-hidden', 'true');
-  element.textContent = text;
-
-  if (color) {
-    element.style.color = color;
-  }
-
-  return element;
-}
-
-function createButton({
-  className,
-  disabled,
-  icon,
-  label,
-  onClick,
-}: {
-  className: string;
-  disabled?: boolean;
-  icon?: Node;
-  label: string;
-  onClick?: () => void;
-}) {
-  const button = document.createElement('button');
-  button.className = className;
-  button.disabled = disabled === true;
-  button.type = 'button';
-
-  if (onClick) {
-    button.addEventListener('click', onClick);
-  }
-
-  if (icon) {
-    button.appendChild(icon);
-  }
-
-  button.appendChild(createText('span', '', label));
-  return button;
-}
-
-function createToggle({
+function createSwitch({
   checked,
   label,
   onChange,
@@ -162,64 +234,31 @@ function createToggle({
   label: string;
   onChange: (checked: boolean) => void;
 }) {
-  const wrapper = createElement('label', 'popup-toggle');
+  const wrapper = createEl('label', 'popup-switch');
   const input = document.createElement('input');
-  const track = createElement('span', 'popup-toggle__track');
-  const thumb = createElement('span', 'popup-toggle__thumb');
-
-  input.checked = checked;
-  input.className = 'popup-toggle__input';
   input.type = 'checkbox';
+  input.checked = checked;
+  input.className = 'popup-switch__input';
   input.setAttribute('aria-label', label);
-  input.addEventListener('change', () => {
-    onChange(input.checked);
-  });
+  input.addEventListener('change', () => onChange(input.checked));
 
+  const track = createEl('span', 'popup-switch__track', [
+    createEl('span', 'popup-switch__thumb'),
+  ]);
   track.setAttribute('aria-hidden', 'true');
-  track.appendChild(thumb);
-  wrapper.append(input, track);
 
+  wrapper.append(input, track);
   return wrapper;
 }
 
-function createDivider() {
-  return createElement('div', 'popup-divider');
-}
-
-function createStatCard(label: string, value: string) {
-  return createElement('div', 'popup-stat', [
-    createText('p', 'popup-stat__label', label),
-    createText('p', 'popup-stat__value', value),
-  ]);
-}
-
-function createHeaderTitle(title: string, alignRight = false) {
-  return createElement(
-    'div',
-    alignRight ? 'popup-header__title' : undefined,
-    [
-      createText('p', 'popup-eyebrow', 'Hanabi Browser Bridge'),
-      createText('h1', 'popup-title', title),
-    ],
-  );
-}
-
-function createLeadingIcon(symbol: string, color: string, subtle = false) {
-  return createElement(
-    'span',
-    classNames('popup-leading-icon', subtle && 'popup-leading-icon--subtle'),
-    [
-      createSymbol(
-        symbol,
-        classNames('popup-symbol', subtle ? 'popup-symbol--small' : 'popup-symbol--large'),
-        color,
-      ),
-    ],
-  );
-}
-
-function createControlState(text: string) {
-  return createText('span', 'popup-control__state', text);
+function applyThemeAttributes() {
+  const resolvedTheme =
+    state.colorScheme === 'system'
+      ? systemDarkQuery.matches
+        ? 'dark'
+        : 'light'
+      : state.colorScheme;
+  document.documentElement.dataset.theme = resolvedTheme;
 }
 
 function getMessages() {
@@ -231,46 +270,72 @@ function formatThreshold(bytes: number) {
   return `${Number.isInteger(mb) ? mb.toFixed(0) : mb.toFixed(1)} MB`;
 }
 
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+function formatTime(ts: number) {
+  const date = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
 function getHandlingModeLabel() {
   const zh = normalizePopupLocale(state.locale) === 'zh';
   switch (state.browserDownloadHandlingMode) {
     case 'always_ask':
-      return zh ? '\u603b\u662f\u8be2\u95ee' : 'Always ask';
+      return zh ? '总是询问' : 'Always ask';
     case 'silent_takeover':
-      return zh ? '\u9759\u9ed8\u63a5\u7ba1' : 'Silent';
+      return zh ? '静默接管' : 'Silent';
     case 'small_files_to_browser':
-      return zh ? '\u5c0f\u6587\u4ef6\u6d4f\u89c8\u5668' : 'Small files browser';
+      return zh ? '小文件交浏览器' : 'Small files browser';
     default:
       return zh
-        ? `\u667a\u80fd < ${formatThreshold(state.browserDownloadSmallFileThreshold)}`
+        ? `智能 < ${formatThreshold(state.browserDownloadSmallFileThreshold)}`
         : `Smart < ${formatThreshold(state.browserDownloadSmallFileThreshold)}`;
   }
 }
 
-function setView(nextView: PopupView) {
-  view = nextView;
-  render();
+function evaluateHealth(
+  telemetry: TelemetrySnapshot | null,
+): 'healthy' | 'warning' | 'degraded' {
+  if (!telemetry) return state.isConnected ? 'healthy' : 'warning';
+  if (
+    telemetry.lastHealthLatencyMs > 500 ||
+    telemetry.headerCacheSize >= telemetry.headerCacheLimit ||
+    (telemetry.healthChecksTotal >= 4 &&
+      telemetry.healthChecksFailed / telemetry.healthChecksTotal > 0.5)
+  ) {
+    return 'degraded';
+  }
+  if (
+    telemetry.avgHealthLatencyMs > 200 ||
+    telemetry.headerCacheSize > telemetry.headerCacheLimit * 0.75
+  ) {
+    return 'warning';
+  }
+  return 'healthy';
 }
 
-function setState(nextState: PopupState) {
-  state = nextState;
+function setView(nextView: PopupView) {
+  view = nextView;
+  if (nextView === 'monitor') {
+    void loadDiagnostics();
+  }
   render();
 }
 
 function patchState(patch: Partial<PopupState>) {
-  state = {
-    ...state,
-    ...patch,
-  };
+  state = { ...state, ...patch };
+  applyThemeAttributes();
   render();
 }
 
 async function syncState() {
   const values = await readPopupStorageState();
   portInputValue = String(values.desktopServicePort);
-
-  setState({
-    ...state,
+  patchState({
     isConnected: values.isConnected,
     isEnabled: !values.shouldDisableExtension,
     enableAutomaticHandoff: values.enableAutomaticHandoff,
@@ -279,21 +344,25 @@ async function syncState() {
     showConnectionBadge: values.showConnectionBadge,
     desktopServicePort: values.desktopServicePort,
     portMode: values.portMode,
+    colorScheme: values.colorScheme,
     locale: values.popupLocale,
   });
 }
 
-async function refreshConnection() {
+async function refreshConnection(options: { force?: boolean } = {}) {
+  const force = options.force === true;
   patchState({ refreshing: true });
-
+  let nextPatch: Partial<PopupState> = { refreshing: false };
   try {
     const response = (await browser.runtime.sendMessage({
       action: 'checkConnection',
+      force,
+      portScan: force ? 'full' : 'primary',
     })) as ConnectionCheckResponse | undefined;
 
     if (response) {
-      setState({
-        ...state,
+      nextPatch = {
+        refreshing: false,
         isConnected: response.status === 'connected',
         desktopServicePort:
           typeof response.apiPort === 'number'
@@ -307,168 +376,265 @@ async function refreshConnection() {
           typeof response.browserDownloadSmallFileThreshold === 'number'
             ? response.browserDownloadSmallFileThreshold
             : state.browserDownloadSmallFileThreshold,
-      });
+        telemetry: response.telemetry ?? state.telemetry,
+      };
     }
-
-    await syncState();
   } finally {
-    patchState({ refreshing: false });
+    patchState(nextPatch);
   }
 }
 
-async function toggleExtension(enabled: boolean) {
-  await browser.storage.local.set({
-    [STORAGE_KEYS.shouldDisableExtension]: !enabled,
-  });
-  await syncState();
+async function loadDiagnostics() {
+  try {
+    const response = (await browser.runtime.sendMessage({
+      action: 'getDiagnostics',
+    })) as DiagnosticsResponse | undefined;
+    if (response) {
+      patchState({
+        telemetry: response.telemetry ?? state.telemetry,
+        logs: Array.isArray(response.logs) ? response.logs : state.logs,
+      });
+    }
+  } catch {
+    // Ignore transient SW message errors.
+  }
 }
 
-async function updateSetting(
-  key: (typeof STORAGE_KEYS)[keyof typeof STORAGE_KEYS],
-  value: boolean,
-) {
-  await browser.storage.local.set({
-    [key]: value,
-  });
-  await syncState();
+async function syncDiagnosticsToDesktop() {
+  patchState({ syncingDiagnostics: true, diagnosticsSynced: false });
+  try {
+    const response = (await browser.runtime.sendMessage({
+      action: 'syncDiagnostics',
+    })) as DiagnosticsResponse | undefined;
+    patchState({
+      syncingDiagnostics: false,
+      diagnosticsSynced: response?.synced === true,
+      telemetry: response?.telemetry ?? state.telemetry,
+      logs: Array.isArray(response?.logs) ? response.logs : state.logs,
+    });
+  } catch {
+    patchState({ syncingDiagnostics: false, diagnosticsSynced: false });
+  }
 }
 
-async function updatePortMode(mode: 'auto' | 'manual') {
-  await browser.storage.local.set({
-    [STORAGE_KEYS.portMode]: mode,
-  });
-  await syncState();
+async function clearExtensionLogs() {
+  await browser.runtime.sendMessage({ action: 'clearLogs' });
+  patchState({ logs: [] });
+}
+
+async function writeStorage(key: string, value: unknown) {
+  await browser.storage.local.set({ [key]: value });
 }
 
 async function commitManualPort(nextValue = portInputValue) {
   const parsedValue = Number(nextValue);
-
   if (
     Number.isInteger(parsedValue) &&
     parsedValue >= 1024 &&
     parsedValue <= 65535
   ) {
-    await browser.storage.local.set({
-      [STORAGE_KEYS.desktopServicePort]: parsedValue,
-    });
-    await syncState();
+    await writeStorage(STORAGE_KEYS.desktopServicePort, parsedValue);
     return;
   }
-
   portInputValue = String(state.desktopServicePort);
   render();
 }
 
-function renderMainView() {
+function renderTopBar() {
   const t = getMessages();
-  const content = document.createDocumentFragment();
+  const items: Array<{
+    id: PopupView;
+    label: string;
+    icon: keyof typeof ICON_STROKES;
+  }> = [
+    { id: 'overview', label: t.navOverview, icon: 'home' },
+    { id: 'monitor', label: t.navMonitor, icon: 'pulse' },
+    { id: 'settings', label: t.navSettings, icon: 'settings' },
+  ];
 
-  content.appendChild(
-    createElement('header', 'popup-header', [
-      createHeaderTitle(t.title),
-      createButton({
-        className: 'popup-button popup-button--secondary',
-        disabled: state.refreshing,
-        icon: createSymbol('↻', 'popup-symbol popup-symbol--small'),
-        label: state.refreshing ? t.checking : t.refresh,
-        onClick: () => {
-          void refreshConnection();
-        },
-      }),
+  const nav = createEl(
+    'nav',
+    'popup-nav',
+    items.map((item) => {
+      const btn = createEl(
+        'button',
+        classNames('popup-nav__item', view === item.id && 'is-active'),
+        [createIcon(item.icon, 15), item.label],
+      );
+      btn.type = 'button';
+      btn.addEventListener('click', () => setView(item.id));
+      return btn;
+    }),
+  );
+
+  const refreshBtn = createEl('button', 'topbar-icon-btn', [
+    createIcon('refresh', 18, state.refreshing ? 'spin' : ''),
+  ]);
+  refreshBtn.type = 'button';
+  refreshBtn.disabled = state.refreshing;
+  refreshBtn.title = t.refresh;
+  refreshBtn.setAttribute('aria-label', t.refresh);
+  refreshBtn.addEventListener('click', () => {
+    void refreshConnection({ force: true }).then(() => {
+      if (view === 'monitor') {
+        void loadDiagnostics();
+      }
+    });
+  });
+
+  return createEl('header', 'popup-topbar', [nav, refreshBtn]);
+}
+
+function renderOverviewView() {
+  const t = getMessages();
+  const frag = document.createDocumentFragment();
+
+  const statusPill = createEl(
+    'span',
+    classNames(
+      'status-pill',
+      state.isConnected ? 'status-pill--success' : 'status-pill--error',
+    ),
+    [
+      createEl('span', 'status-pill__dot'),
+      state.isConnected ? t.connected : t.disconnected,
+    ],
+  );
+
+  const connectionCard = createEl('section', 'popup-card', [
+    createEl('div', 'popup-row', [
+      createEl('div', 'popup-row__lead', [
+        createEl(
+          'span',
+          classNames(
+            'popup-icon-badge',
+            state.isConnected
+              ? 'popup-icon-badge--success'
+              : 'popup-icon-badge--error',
+          ),
+          [createIcon('cloud', 18)],
+        ),
+        createEl('div', 'popup-copy', [
+          createText('p', 'popup-row-title', t.desktopLink),
+          createText(
+            'p',
+            'popup-row-desc',
+            state.isConnected ? t.desktopReachable : t.desktopOffline,
+          ),
+        ]),
+      ]),
+      statusPill,
+    ]),
+    createEl('div', 'popup-divider'),
+    createEl('div', 'popup-row', [
+      createEl('div', 'popup-row__lead', [
+        createEl('span', 'popup-icon-badge popup-icon-badge--accent', [
+          createIcon('power', 17),
+        ]),
+        createEl('div', 'popup-copy', [
+          createText('p', 'popup-row-title', t.extensionState),
+          createText('p', 'popup-row-desc', t.extensionStateHint),
+        ]),
+      ]),
+      createEl('div', 'popup-row__trail', [
+        createSwitch({
+          checked: state.isEnabled,
+          label: t.extensionState,
+          onChange: (checked) => {
+            patchState({ isEnabled: checked });
+            void writeStorage(STORAGE_KEYS.shouldDisableExtension, !checked);
+          },
+        }),
+      ]),
+    ]),
+  ]);
+
+  frag.appendChild(connectionCard);
+
+  const latencyText =
+    state.telemetry && state.telemetry.lastHealthLatencyMs > 0
+      ? `${state.telemetry.lastHealthLatencyMs} ms`
+      : '--';
+  const hookText = state.telemetry?.webRequestAttached
+    ? t.monitorWebRequestActive
+    : t.monitorWebRequestIdle;
+
+  frag.appendChild(
+    createEl('div', 'metric-grid', [
+      createEl('div', 'metric-tile', [
+        createText('p', 'metric-tile__label', t.mode),
+        createText(
+          'p',
+          'metric-tile__value',
+          firefox ? t.observedRelayMenu : getHandlingModeLabel(),
+        ),
+      ]),
+      createEl('div', 'metric-tile', [
+        createText('p', 'metric-tile__label', t.port),
+        createText(
+          'p',
+          'metric-tile__value metric-tile__value--mono',
+          getHanabiDesktopServiceHost(state.desktopServicePort),
+        ),
+      ]),
+      createEl('div', 'metric-tile', [
+        createText('p', 'metric-tile__label', t.monitorLatency),
+        createText('p', 'metric-tile__value metric-tile__value--mono', latencyText),
+      ]),
+      createEl('div', 'metric-tile', [
+        createText('p', 'metric-tile__label', t.monitorWebRequest),
+        createText('p', 'metric-tile__value', hookText),
+      ]),
     ]),
   );
 
-  const statusRow = createElement('div', 'popup-row popup-row--status', [
-    createElement('div', 'popup-row__side', [
-      createLeadingIcon('☁', state.isConnected ? '#6ccb5f' : '#ff6b6b'),
-      createElement('div', 'popup-copy', [
-        createText('p', 'popup-label', t.desktopLink),
+  const monitorRowBtn = createEl('button', 'popup-row popup-row--clickable', [
+    createEl('div', 'popup-row__lead', [
+      createEl('span', 'popup-icon-badge popup-icon-badge--accent', [
+        createIcon('pulse', 17),
+      ]),
+      createEl('div', 'popup-copy', [
+        createText('p', 'popup-row-title', t.openMonitor),
         createText(
           'p',
-          'popup-value',
-          state.isConnected ? t.desktopReachable : t.desktopOffline,
+          'popup-row-desc',
+          state.telemetry
+            ? `${t.monitorHeaderCache}: ${state.telemetry.headerCacheSize}/${state.telemetry.headerCacheLimit} · ${t.monitorSwWakes}: ${state.telemetry.swWakeCount}`
+            : t.sectionRuntime,
         ),
       ]),
     ]),
-    createText(
-      'span',
-      classNames(
-        'popup-badge',
-        state.isConnected ? 'popup-badge--success' : 'popup-badge--danger',
-      ),
-      state.isConnected ? t.connected : t.disconnected,
-    ),
+    createEl('span', 'popup-chevron', [createIcon('chevronRight', 16)]),
   ]);
+  monitorRowBtn.type = 'button';
+  monitorRowBtn.addEventListener('click', () => setView('monitor'));
 
-  const extensionStateIcon = state.isEnabled
-    ? createSymbol('✓', 'popup-symbol popup-symbol--small', '#6ccb5f')
-    : createSymbol('×', 'popup-symbol popup-symbol--small', '#ff6b6b');
-
-  const extensionRow = createElement('div', 'popup-row', [
-    createElement('div', 'popup-row__side', [
-      createLeadingIcon('⇄', '#60cdff', true),
-      createElement('div', 'popup-copy', [
-        createElement('div', 'popup-inline', [
-          createText('p', 'popup-label', t.extensionState),
-          createElement('span', 'popup-inline-state', [extensionStateIcon]),
-        ]),
-        createText('p', 'popup-copy__muted', t.extensionStateHint),
+  const settingsRowBtn = createEl('button', 'popup-row popup-row--clickable', [
+    createEl('div', 'popup-row__lead', [
+      createEl('span', 'popup-icon-badge', [createIcon('settings', 17)]),
+      createEl('div', 'popup-copy', [
+        createText('p', 'popup-row-title', t.openSettings),
+        createText(
+          'p',
+          'popup-row-desc',
+          `${browserLabel} · v${browser.runtime.getManifest().version}`,
+        ),
       ]),
     ]),
-    createElement('div', 'popup-control', [
-      createControlState(state.isEnabled ? t.enabled : t.disabled),
-      createToggle({
-        checked: state.isEnabled,
-        label: t.extensionState,
-        onChange: (checked) => {
-          state.isEnabled = checked;
-          render();
-          void toggleExtension(checked);
-        },
-      }),
-    ]),
+    createEl('span', 'popup-chevron', [createIcon('chevronRight', 16)]),
   ]);
+  settingsRowBtn.type = 'button';
+  settingsRowBtn.addEventListener('click', () => setView('settings'));
 
-  const statsGrid = createElement('div', 'popup-stats', [
-    createStatCard(t.browser, browserLabel),
-    createStatCard(
-      t.mode,
-      firefox ? t.observedRelayMenu : getHandlingModeLabel(),
-    ),
-    createStatCard(t.port, getHanabiDesktopServiceHost(state.desktopServicePort)),
-    createStatCard(t.version, `v${browser.runtime.getManifest().version}`),
-  ]);
-
-  const settingsRow = createElement('div', 'popup-row', [
-    createElement('div', 'popup-row__side', [
-      createLeadingIcon('⚙', '#cfcfcf', true),
-      createElement('div', 'popup-copy', [
-        createText('p', 'popup-label', t.settings),
-        createText('p', 'popup-copy__muted', t.openSettings),
-      ]),
-    ]),
-    createButton({
-      className: 'popup-button popup-button--secondary',
-      label: t.openSettings,
-      onClick: () => {
-        setView('settings');
-      },
-    }),
-  ]);
-
-  content.appendChild(
-    createElement('section', 'popup-card', [
-      statusRow,
-      createDivider(),
-      extensionRow,
-      createDivider(),
-      statsGrid,
-      createDivider(),
-      settingsRow,
+  frag.appendChild(
+    createEl('section', 'popup-card', [
+      monitorRowBtn,
+      createEl('div', 'popup-divider'),
+      settingsRowBtn,
     ]),
   );
 
-  content.appendChild(
+  frag.appendChild(
     createText(
       'p',
       'popup-footer',
@@ -476,142 +642,318 @@ function renderMainView() {
     ),
   );
 
-  return content;
+  return frag;
+}
+
+function renderMonitorView() {
+  const t = getMessages();
+  const frag = document.createDocumentFragment();
+  const telemetry = state.telemetry;
+  const health = evaluateHealth(telemetry);
+
+  const healthLabel =
+    health === 'healthy'
+      ? t.monitorHealthy
+      : health === 'warning'
+        ? t.monitorWarning
+        : t.monitorDegraded;
+  const healthBadgeClass =
+    health === 'healthy'
+      ? 'status-pill--success'
+      : health === 'warning'
+        ? 'status-pill--warning'
+        : 'status-pill--error';
+
+  const syncBtn = createEl('button', 'popup-btn popup-btn--primary', [
+    createIcon('upload', 15),
+    state.diagnosticsSynced ? t.monitorSynced : t.monitorSyncButton,
+  ]);
+  syncBtn.type = 'button';
+  syncBtn.disabled = state.syncingDiagnostics || !state.isConnected;
+  syncBtn.addEventListener('click', () => {
+    void syncDiagnosticsToDesktop();
+  });
+
+  frag.appendChild(
+    createEl('section', 'popup-section', [
+      createText('p', 'popup-section__title', t.sectionRuntime),
+      createEl('div', 'popup-card', [
+        createEl('div', 'popup-row', [
+          createEl('div', 'popup-row__lead', [
+            createEl(
+              'span',
+              classNames(
+                'popup-icon-badge',
+                health === 'healthy'
+                  ? 'popup-icon-badge--success'
+                  : health === 'warning'
+                    ? 'popup-icon-badge--warning'
+                    : 'popup-icon-badge--error',
+              ),
+              [createIcon('pulse', 18)],
+            ),
+            createEl('div', 'popup-copy', [
+              createText('p', 'popup-row-title', t.monitorHealthLabel),
+              createEl('span', classNames('status-pill', healthBadgeClass), [
+                createEl('span', 'status-pill__dot'),
+                healthLabel,
+              ]),
+            ]),
+          ]),
+          syncBtn,
+        ]),
+      ]),
+    ]),
+  );
+
+  frag.appendChild(
+    createEl('div', 'metric-grid', [
+      createEl('div', 'metric-tile', [
+        createText('p', 'metric-tile__label', t.monitorSwWakes),
+        createText(
+          'p',
+          'metric-tile__value metric-tile__value--mono',
+          telemetry
+            ? `#${telemetry.swWakeCount} (${telemetry.lastHydrateDurationMs}ms)`
+            : '--',
+        ),
+      ]),
+      createEl('div', 'metric-tile', [
+        createText('p', 'metric-tile__label', t.monitorLatency),
+        createText(
+          'p',
+          'metric-tile__value metric-tile__value--mono',
+          telemetry
+            ? `${telemetry.lastHealthLatencyMs}ms / avg ${telemetry.avgHealthLatencyMs}ms`
+            : '--',
+        ),
+      ]),
+      createEl('div', 'metric-tile', [
+        createText('p', 'metric-tile__label', t.monitorWebRequest),
+        createText(
+          'p',
+          'metric-tile__value',
+          telemetry
+            ? `${telemetry.webRequestAttached ? t.monitorWebRequestActive : t.monitorWebRequestIdle} (${telemetry.webRequestEventsTotal})`
+            : '--',
+        ),
+      ]),
+      createEl('div', 'metric-tile', [
+        createText('p', 'metric-tile__label', t.monitorHeaderCache),
+        createText(
+          'p',
+          'metric-tile__value metric-tile__value--mono',
+          telemetry
+            ? `${telemetry.headerCacheSize}/${telemetry.headerCacheLimit} · ${formatBytes(telemetry.headerCacheEstimatedBytes)}`
+            : '--',
+        ),
+      ]),
+      createEl('div', 'metric-tile', [
+        createText('p', 'metric-tile__label', t.monitorPortProbes),
+        createText(
+          'p',
+          'metric-tile__value metric-tile__value--mono',
+          telemetry
+            ? `${telemetry.totalPortsProbed} (${telemetry.lastPortScanMode})`
+            : '--',
+        ),
+      ]),
+      createEl('div', 'metric-tile', [
+        createText('p', 'metric-tile__label', t.monitorHandoffs),
+        createText(
+          'p',
+          'metric-tile__value metric-tile__value--mono',
+          telemetry
+            ? `${telemetry.handoffsSucceeded} ok / ${telemetry.handoffsFailed} err`
+            : '--',
+        ),
+      ]),
+    ]),
+  );
+
+  const clearBtn = createEl('button', 'popup-btn popup-btn--compact', [
+    createIcon('trash', 14),
+    t.monitorClearLogs,
+  ]);
+  clearBtn.type = 'button';
+  clearBtn.disabled = state.logs.length === 0;
+  clearBtn.addEventListener('click', () => {
+    void clearExtensionLogs();
+  });
+
+  const logList = createEl('div', 'log-list');
+  if (state.logs.length === 0) {
+    logList.appendChild(createText('p', 'log-empty', t.monitorNoLogs));
+  } else {
+    for (const entry of state.logs.slice(0, 30)) {
+      logList.appendChild(
+        createEl('div', 'log-item', [
+          createEl('div', 'log-item__meta', [
+            createText('span', `log-level log-level--${entry.level}`, entry.level),
+            createText('span', '', `[${entry.category}]`),
+            createText('span', '', formatTime(entry.ts)),
+            entry.durationMs !== undefined
+              ? createText('span', '', `${entry.durationMs}ms`)
+              : null,
+          ]),
+          createText('p', 'log-item__msg', entry.message),
+        ]),
+      );
+    }
+  }
+
+  frag.appendChild(
+    createEl('section', 'popup-section', [
+      createEl('div', 'popup-section__bar', [
+        createText('p', 'popup-section__title', t.sectionLogs),
+        clearBtn,
+      ]),
+      createEl('div', 'popup-card', [logList]),
+    ]),
+  );
+
+  return frag;
 }
 
 function renderSettingsView() {
   const t = getMessages();
   const usesManualPort = state.portMode !== 'auto';
-  const content = document.createDocumentFragment();
+  const frag = document.createDocumentFragment();
 
-  content.appendChild(
-    createElement('header', 'popup-header popup-header--settings', [
-      createButton({
-        className: 'popup-button popup-button--secondary',
-        icon: createSymbol('←', 'popup-symbol popup-symbol--small'),
-        label: t.back,
-        onClick: () => {
-          setView('main');
-        },
-      }),
-      createHeaderTitle(t.settings, true),
-    ]),
-  );
-
-  const settingsCard = createElement('section', 'popup-card', [
-    createElement('div', 'popup-card__header', [
-      createSymbol('⚙', 'popup-symbol popup-symbol--small', '#cfcfcf'),
-      createText('p', 'popup-label', t.settings),
-    ]),
-  ]);
-
-  function createSettingRow(
-    label: string,
-    hint: string,
-    checked: boolean,
-    onChange: (checked: boolean) => void,
+  function createSegmentedControl<T extends string>(
+    options: Array<{ value: T; label: string }>,
+    current: T,
+    onSelect: (value: T) => void,
   ) {
-    return createElement('div', 'popup-row', [
-      createElement('div', 'popup-copy', [
-        createText('p', 'popup-value popup-value--strong', label),
-        createText('p', 'popup-copy__muted', hint),
+    return createEl(
+      'div',
+      'segmented',
+      options.map((opt) => {
+        const btn = createEl(
+          'button',
+          classNames('segmented__btn', current === opt.value && 'is-active'),
+          [opt.label],
+        );
+        btn.type = 'button';
+        btn.addEventListener('click', () => onSelect(opt.value));
+        return btn;
+      }),
+    );
+  }
+
+  function createSwitchRow(
+    title: string,
+    desc: string,
+    checked: boolean,
+    onChange: (next: boolean) => void,
+  ) {
+    return createEl('div', 'popup-row', [
+      createEl('div', 'popup-copy', [
+        createText('p', 'popup-row-title', title),
+        createText('p', 'popup-row-desc', desc),
       ]),
-      createElement('div', 'popup-control', [
-        createControlState(checked ? t.enabled : t.disabled),
-        createToggle({
-          checked,
-          label,
-          onChange,
-        }),
-      ]),
+      createSwitch({ checked, label: title, onChange }),
     ]);
   }
 
-  settingsCard.appendChild(
-    createSettingRow(
-      t.automaticHandoff,
-      t.automaticHandoffHint,
-      state.enableAutomaticHandoff,
-      (checked) => {
-        state.enableAutomaticHandoff = checked;
-        render();
-        void updateSetting(STORAGE_KEYS.enableAutomaticHandoff, checked);
-      },
-    ),
+  // Section 1: Appearance (Color Theme only)
+  frag.appendChild(
+    createEl('section', 'popup-section', [
+      createText('p', 'popup-section__title', t.sectionAppearance),
+      createEl('div', 'popup-card', [
+        createEl('div', 'popup-row popup-row--stacked', [
+          createText('p', 'popup-row-title', t.colorSchemeLabel),
+          createSegmentedControl<ColorSchemePreference>(
+            [
+              { value: 'system', label: t.colorSchemeSystem },
+              { value: 'dark', label: t.colorSchemeDark },
+              { value: 'light', label: t.colorSchemeLight },
+            ],
+            state.colorScheme,
+            (nextScheme) => {
+              patchState({ colorScheme: nextScheme });
+              void writeStorage(STORAGE_KEYS.colorScheme, nextScheme);
+            },
+          ),
+        ]),
+      ]),
+    ]),
   );
-  settingsCard.appendChild(createDivider());
-  settingsCard.appendChild(
-    createSettingRow(
-      t.contextMenus,
-      t.contextMenusHint,
-      state.enableContextMenus,
-      (checked) => {
-        void updateSetting(STORAGE_KEYS.enableContextMenus, checked);
-      },
-    ),
-  );
-  settingsCard.appendChild(createDivider());
-  settingsCard.appendChild(
-    createSettingRow(
-      t.notifications,
-      t.notificationsHint,
-      state.showNotifications,
-      (checked) => {
-        void updateSetting(STORAGE_KEYS.showNotifications, checked);
-      },
-    ),
-  );
-  settingsCard.appendChild(createDivider());
-  settingsCard.appendChild(
-    createSettingRow(
-      t.connectionBadge,
-      t.connectionBadgeHint,
-      state.showConnectionBadge,
-      (checked) => {
-        void updateSetting(STORAGE_KEYS.showConnectionBadge, checked);
-      },
-    ),
-  );
-  settingsCard.appendChild(createDivider());
 
-  const portModeRow = createElement('div', 'popup-row popup-row--stacked', [
-    createElement('div', 'popup-copy', [
-      createText('p', 'popup-value popup-value--strong', t.portModeLabel),
-      createText(
-        'p',
-        'popup-copy__muted',
-        usesManualPort ? t.portModeManualHint : t.portModeAutoHint,
+  // Section 2: Download & Behavior
+  frag.appendChild(
+    createEl('section', 'popup-section', [
+      createText('p', 'popup-section__title', t.sectionGeneral),
+      createEl('div', 'popup-card', [
+        createSwitchRow(
+          t.automaticHandoff,
+          t.automaticHandoffHint,
+          state.enableAutomaticHandoff,
+          (checked) => {
+            patchState({ enableAutomaticHandoff: checked });
+            void writeStorage(STORAGE_KEYS.enableAutomaticHandoff, checked);
+          },
+        ),
+        createEl('div', 'popup-divider'),
+        createSwitchRow(
+          t.contextMenus,
+          t.contextMenusHint,
+          state.enableContextMenus,
+          (checked) => {
+            patchState({ enableContextMenus: checked });
+            void writeStorage(STORAGE_KEYS.enableContextMenus, checked);
+          },
+        ),
+        createEl('div', 'popup-divider'),
+        createSwitchRow(
+          t.notifications,
+          t.notificationsHint,
+          state.showNotifications,
+          (checked) => {
+            patchState({ showNotifications: checked });
+            void writeStorage(STORAGE_KEYS.showNotifications, checked);
+          },
+        ),
+        createEl('div', 'popup-divider'),
+        createSwitchRow(
+          t.connectionBadge,
+          t.connectionBadgeHint,
+          state.showConnectionBadge,
+          (checked) => {
+            patchState({ showConnectionBadge: checked });
+            void writeStorage(STORAGE_KEYS.showConnectionBadge, checked);
+          },
+        ),
+      ]),
+    ]),
+  );
+
+  // Section 3: Desktop Connection / Port
+  const connectionChildren: Child[] = [
+    createEl('div', 'popup-row popup-row--stacked', [
+      createEl('div', 'popup-copy', [
+        createText('p', 'popup-row-title', t.portModeLabel),
+        createText(
+          'p',
+          'popup-row-desc',
+          usesManualPort ? t.portModeManualHint : t.portModeAutoHint,
+        ),
+      ]),
+      createSegmentedControl<'auto' | 'manual'>(
+        [
+          { value: 'auto', label: t.portModeAuto },
+          { value: 'manual', label: t.portModeManual },
+        ],
+        usesManualPort ? 'manual' : 'auto',
+        (mode) => {
+          patchState({ portMode: mode });
+          void writeStorage(STORAGE_KEYS.portMode, mode);
+        },
       ),
     ]),
-    createElement('div', 'popup-segmented', [
-      createButton({
-        className: classNames(
-          'popup-segmented__button',
-          !usesManualPort && 'is-active',
-        ),
-        label: t.portModeAuto,
-        onClick: () => {
-          void updatePortMode('auto');
-        },
-      }),
-      createButton({
-        className: classNames(
-          'popup-segmented__button',
-          usesManualPort && 'is-active',
-        ),
-        label: t.portModeManual,
-        onClick: () => {
-          void updatePortMode('manual');
-        },
-      }),
-    ]),
-  ]);
-
-  settingsCard.appendChild(portModeRow);
+  ];
 
   if (usesManualPort) {
-    settingsCard.appendChild(createDivider());
-
     const manualPortInput = document.createElement('input');
     manualPortInput.className = 'popup-input';
     manualPortInput.inputMode = 'numeric';
@@ -633,53 +975,69 @@ function renderSettingsView() {
       }
     });
 
-    settingsCard.appendChild(
-      createElement('div', 'popup-row popup-row--stacked', [
-        createElement('div', 'popup-copy', [
-          createText('p', 'popup-value popup-value--strong', t.manualPort),
-          createText('p', 'popup-copy__muted', t.manualPortHint),
+    connectionChildren.push(
+      createEl('div', 'popup-divider'),
+      createEl('div', 'popup-row popup-row--stacked', [
+        createEl('div', 'popup-copy', [
+          createText('p', 'popup-row-title', t.manualPort),
+          createText('p', 'popup-row-desc', t.manualPortHint),
         ]),
         manualPortInput,
       ]),
     );
   }
 
-  content.appendChild(settingsCard);
-  return content;
+  frag.appendChild(
+    createEl('section', 'popup-section', [
+      createText('p', 'popup-section__title', t.sectionConnection),
+      createEl('div', 'popup-card', connectionChildren),
+    ]),
+  );
+
+  return frag;
 }
 
 function render() {
-  const root = createElement('div', 'popup-root');
-  const shell = createElement('div', 'popup-shell');
-
-  shell.appendChild(
-    view === 'settings' ? renderSettingsView() : renderMainView(),
-  );
+  applyThemeAttributes();
+  const root = createEl('div', 'popup-root');
+  const shell = createEl('div', 'popup-shell', [
+    renderTopBar(),
+    view === 'overview'
+      ? renderOverviewView()
+      : view === 'monitor'
+        ? renderMonitorView()
+        : renderSettingsView(),
+  ]);
   root.appendChild(shell);
   rootElement.replaceChildren(root);
 }
 
 function handleStorageChange(changes: Record<string, unknown>, areaName: string) {
-  if (areaName !== 'local') {
-    return;
-  }
-
-  if (
-    STORAGE_KEYS.isConnected in changes ||
-    STORAGE_KEYS.popupLocale in changes ||
-    STORAGE_KEYS.shouldDisableExtension in changes ||
-    STORAGE_KEYS.enableAutomaticHandoff in changes ||
-    STORAGE_KEYS.enableContextMenus in changes ||
-    STORAGE_KEYS.showNotifications in changes ||
-    STORAGE_KEYS.showConnectionBadge in changes ||
-    STORAGE_KEYS.desktopServicePort in changes ||
-    STORAGE_KEYS.portMode in changes
-  ) {
+  if (areaName !== 'local') return;
+  const relevantKeys = [
+    STORAGE_KEYS.isConnected,
+    STORAGE_KEYS.popupLocale,
+    STORAGE_KEYS.shouldDisableExtension,
+    STORAGE_KEYS.enableAutomaticHandoff,
+    STORAGE_KEYS.enableContextMenus,
+    STORAGE_KEYS.showNotifications,
+    STORAGE_KEYS.showConnectionBadge,
+    STORAGE_KEYS.desktopServicePort,
+    STORAGE_KEYS.portMode,
+    STORAGE_KEYS.colorScheme,
+  ];
+  if (relevantKeys.some((key) => key in changes)) {
     void syncState();
   }
 }
 
+systemDarkQuery.addEventListener('change', () => {
+  if (state.colorScheme === 'system') {
+    applyThemeAttributes();
+  }
+});
+
 render();
 browser.storage.onChanged.addListener(handleStorageChange);
 void syncState();
-void refreshConnection();
+void refreshConnection({ force: false });

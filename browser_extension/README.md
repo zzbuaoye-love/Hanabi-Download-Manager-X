@@ -2,6 +2,16 @@
 
 This directory contains the browser extension source for Hanabi Download Manager X.
 
+In the Windows **New download** window, review the link, file name, and destination.
+Expand **Request details** to see the source host, header count, and which browser
+metadata accompanies the download.
+
+## Pair the extension
+
+On Windows, start Hanabi and enable the extension. Firefox, Chrome and Edge pair automatically through a native messaging host registered for the current Windows user. Older desktop builds still support manual pairing in the extension options.
+
+Automatic handoff keeps the browser download until the desktop acknowledges receipt.
+
 ## Structure
 
 - `app/`: single-source WXT + TypeScript + React project
