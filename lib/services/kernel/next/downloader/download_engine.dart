@@ -2393,7 +2393,7 @@ class DownloadEngine {
 
       final int perSegmentLimit = params.speedLimitBytesPerSecond;
       int bytesThisSecond = 0;
-      DateTime secondStart = DateTime.now();
+      var limitWindow = Stopwatch()..start();
 
       Future<void> flushDirectWriteBuffer() async {
         final buffer = directWriteBuffer;
@@ -2428,17 +2428,19 @@ class DownloadEngine {
 
         if (perSegmentLimit > 0) {
           bytesThisSecond += toWrite.length;
-          final elapsed = DateTime.now().difference(secondStart);
-          if (bytesThisSecond >= perSegmentLimit) {
-            final sleepMs = 1000 - elapsed.inMilliseconds;
-            if (sleepMs > 10) {
-              await Future.delayed(Duration(milliseconds: sleepMs));
-            }
+          final expectedMicros =
+              (bytesThisSecond * Duration.microsecondsPerSecond) ~/
+                  perSegmentLimit;
+          final remainingMicros =
+              expectedMicros - limitWindow.elapsedMicroseconds;
+          if (remainingMicros > 1000) {
+            await Future<void>.delayed(
+              Duration(microseconds: remainingMicros.clamp(1000, 250000)),
+            );
+          }
+          if (limitWindow.elapsed >= const Duration(seconds: 1)) {
             bytesThisSecond = 0;
-            secondStart = DateTime.now();
-          } else if (elapsed.inMilliseconds >= 1000) {
-            bytesThisSecond = 0;
-            secondStart = DateTime.now();
+            limitWindow = Stopwatch()..start();
           }
         }
 
