@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import 'dart:async';
 import 'dart:io';
 import 'package:http/http.dart' as http;
+import '../../../services/kernel/next/server/http_server.dart';
 import 'dart:convert';
 import 'package:url_launcher/url_launcher.dart';
 import '../../../services/kernel/kernel_manager.dart';
@@ -55,6 +56,21 @@ class _StatusPageState extends State<StatusPage> {
       Localizations.localeOf(context).languageCode.toLowerCase().startsWith(
             'zh',
           );
+
+  Future<http.Response> _getBrowserBridge(Uri uri, Duration timeout) async {
+    final client = http.Client();
+    try {
+      final request = http.Request('GET', uri)
+        ..followRedirects = false
+        ..headers.addAll(NsfxHttpServer.desktopHeaders(uri.port));
+      return await client
+          .send(request)
+          .then(http.Response.fromStream)
+          .timeout(timeout);
+    } finally {
+      client.close();
+    }
+  }
 
   String _browserBridgeBaseUrl() {
     return context.read<ClientConfigService>().getBrowserExtensionBaseUrl();
@@ -321,11 +337,10 @@ class _StatusPageState extends State<StatusPage> {
       });
 
       try {
-        final response = await http
-            .get(
-              Uri.parse('${_browserBridgeBaseUrl()}/download/statistics'),
-            )
-            .timeout(const Duration(seconds: 2));
+        final response = await _getBrowserBridge(
+          Uri.parse('${_browserBridgeBaseUrl()}/download/statistics'),
+          const Duration(seconds: 2),
+        );
 
         if (response.statusCode == 200) {
           final result = jsonDecode(response.body);
@@ -365,11 +380,10 @@ class _StatusPageState extends State<StatusPage> {
     });
 
     try {
-      final response = await http
-          .get(
-            Uri.parse('${_browserBridgeBaseUrl()}/health'),
-          )
-          .timeout(const Duration(seconds: 3));
+      final response = await _getBrowserBridge(
+        Uri.parse('${_browserBridgeBaseUrl()}/health'),
+        const Duration(seconds: 3),
+      );
 
       if (response.statusCode == 200) {
         final result = jsonDecode(response.body);
@@ -421,9 +435,10 @@ class _StatusPageState extends State<StatusPage> {
     for (final entry in tests) {
       try {
         final stopwatch = Stopwatch()..start();
-        final response = await http.get(Uri.parse(entry.value)).timeout(
-              const Duration(seconds: 3),
-            );
+        final response = await _getBrowserBridge(
+          Uri.parse(entry.value),
+          const Duration(seconds: 3),
+        );
         stopwatch.stop();
 
         if (!mounted) return;

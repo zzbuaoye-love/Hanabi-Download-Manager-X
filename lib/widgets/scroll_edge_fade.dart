@@ -2,19 +2,133 @@
 ///
 /// 目的：内容滚到页头下沿时不要被硬切出一条直边，而是柔和地消失。
 ///
-/// 关键约束是**只在真的有内容被滚上去时才出现**：监听滚动位置，离边缘越远遮罩越强，
-/// 停在顶部时完全不生效。否则首屏第一行文字会被永久糊掉，还会凭空多出一截空白。
+/// 关键性能优化：
+/// - 标准 `ShaderMask` 即使在未滚动状态（`top == 0 && bottom == 0`）也会无条件推入
+///   `ShaderMaskLayer`，强制 GPU 为整页分配全屏离屏纹理（`saveLayer`），导致内部任意
+///   按钮悬停、点击缩放及页面过渡动画逐帧承受离屏合成开销。
+/// - 本组件采用自定义 [ConditionalShaderMask]（`RenderProxyBox`）：当两端渐隐均为 0 时
+///   直接透传 `context.paintChild`（**零离屏图层、零 Shader 分配、且保持恒定树形不丢滚动位置**）；
+///   仅在实际发生边缘渐隐时才复用缓存的 `ShaderMaskLayer` 与 `Shader`。
 library;
 
 import 'dart:math' as math;
 import 'dart:ui';
 
+import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 
 /// 上/下边缘的遮罩强度（0 = 不生效，1 = 完整强度）。
 typedef _EdgeProgress = ({double top, double bottom});
 
 const _EdgeProgress _idle = (top: 0.0, bottom: 0.0);
+
+/// 仅在 [active] 为 true 时才推入 [ShaderMaskLayer] 的高性能遮罩渲染节点。
+///
+/// [active] 为 false 时直接绘制子节点，完全避免 `saveLayer` 离屏纹理分配，
+/// 同时保持 Widget / Element / RenderObject 树结构恒定。
+class ConditionalShaderMask extends SingleChildRenderObjectWidget {
+  const ConditionalShaderMask({
+    super.key,
+    required this.active,
+    required this.shaderCallback,
+    this.blendMode = BlendMode.dstIn,
+    super.child,
+  });
+
+  final bool active;
+  final ShaderCallback shaderCallback;
+  final BlendMode blendMode;
+
+  @override
+  RenderConditionalShaderMask createRenderObject(BuildContext context) {
+    return RenderConditionalShaderMask(
+      active: active,
+      shaderCallback: shaderCallback,
+      blendMode: blendMode,
+    );
+  }
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant RenderConditionalShaderMask renderObject,
+  ) {
+    renderObject
+      ..active = active
+      ..shaderCallback = shaderCallback
+      ..blendMode = blendMode;
+  }
+}
+
+class RenderConditionalShaderMask extends RenderProxyBox {
+  RenderConditionalShaderMask({
+    required bool active,
+    required ShaderCallback shaderCallback,
+    required BlendMode blendMode,
+  })  : _active = active,
+        _shaderCallback = shaderCallback,
+        _blendMode = blendMode;
+
+  bool _active;
+  bool get active => _active;
+  set active(bool value) {
+    if (_active == value) return;
+    _active = value;
+    if (!value) {
+      layer = null;
+    }
+    markNeedsPaint();
+    markNeedsCompositingBitsUpdate();
+  }
+
+  ShaderCallback _shaderCallback;
+  ShaderCallback get shaderCallback => _shaderCallback;
+  set shaderCallback(ShaderCallback value) {
+    if (identical(_shaderCallback, value)) return;
+    _shaderCallback = value;
+    if (_active) {
+      markNeedsPaint();
+    }
+  }
+
+  BlendMode _blendMode;
+  BlendMode get blendMode => _blendMode;
+  set blendMode(BlendMode value) {
+    if (_blendMode == value) return;
+    _blendMode = value;
+    if (_active) {
+      markNeedsPaint();
+    }
+  }
+
+  @override
+  bool get alwaysNeedsCompositing => child != null && _active;
+
+  @override
+  ShaderMaskLayer? get layer => super.layer as ShaderMaskLayer?;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final currentChild = child;
+    if (currentChild == null) {
+      layer = null;
+      return;
+    }
+    if (!_active || size.isEmpty) {
+      layer = null;
+      context.paintChild(currentChild, offset);
+      return;
+    }
+
+    final rect = Offset.zero & size;
+    layer ??= ShaderMaskLayer();
+    layer!
+      ..shader = _shaderCallback(rect)
+      ..maskRect = rect
+      ..blendMode = _blendMode;
+    context.pushLayer(layer!, super.paint, offset);
+  }
+}
 
 class ScrollEdgeFade extends StatefulWidget {
   const ScrollEdgeFade({
@@ -46,8 +160,6 @@ class ScrollEdgeFade extends StatefulWidget {
 }
 
 class _ScrollEdgeFadeState extends State<ScrollEdgeFade> {
-  /// 用 ValueNotifier 而不是 setState：滚动时只重建遮罩本身，
-  /// 下面的列表子树原样复用，不会因为遮罩变化而整棵重建。
   final ValueNotifier<_EdgeProgress> _progress = ValueNotifier(_idle);
 
   bool get _hasBlur => widget.blurSigma > 0 && widget.blurLayers > 0;
@@ -59,7 +171,6 @@ class _ScrollEdgeFadeState extends State<ScrollEdgeFade> {
   }
 
   bool _onScroll(ScrollNotification notification) {
-    // depth != 0 是嵌套在内部的滚动区，与本层边缘无关
     if (notification.depth != 0) return false;
     final metrics = notification.metrics;
     if (metrics.axis != Axis.vertical || !metrics.hasContentDimensions) {
@@ -68,7 +179,6 @@ class _ScrollEdgeFadeState extends State<ScrollEdgeFade> {
 
     double ratio(double distance, double extent) {
       if (extent <= 0) return 0.0;
-      // 量化到 0.05，避免每一帧都触发遮罩重建
       final raw = (distance / extent).clamp(0.0, 1.0);
       return (raw * 20).roundToDouble() / 20;
     }
@@ -128,10 +238,14 @@ class _ScrollEdgeFadeState extends State<ScrollEdgeFade> {
       child: RepaintBoundary(
         child: ValueListenableBuilder<_EdgeProgress>(
           valueListenable: _progress,
-          // child 原样透传，滚动时不重建列表子树（也保住滚动位置）
           child: widget.child,
           builder: (context, progress, child) {
-            final masked = ShaderMask(
+            final topActive = widget.topExtent > 0 && progress.top > 0;
+            final bottomActive = widget.bottomExtent > 0 && progress.bottom > 0;
+            final isMaskActive = topActive || bottomActive;
+
+            final masked = ConditionalShaderMask(
+              active: isMaskActive,
               blendMode: BlendMode.dstIn,
               shaderCallback: (bounds) => _buildMaskShader(bounds, progress),
               child: child,
@@ -139,8 +253,6 @@ class _ScrollEdgeFadeState extends State<ScrollEdgeFade> {
 
             if (!_hasBlur) return masked;
 
-            // 结构保持稳定：模糊层始终挂着，靠高度归零来"关闭"，
-            // 否则树形变化会重建滚动区、丢掉滚动位置。
             return Stack(
               fit: StackFit.passthrough,
               children: [
@@ -176,7 +288,6 @@ class _ScrollEdgeFadeState extends State<ScrollEdgeFade> {
   }
 }
 
-/// 高度递减、模糊递增的堆叠层，合成"越靠边越糊"的渐进模糊。
 class _EdgeBlur extends StatelessWidget {
   const _EdgeBlur({
     required this.extent,
@@ -194,7 +305,6 @@ class _EdgeBlur extends StatelessWidget {
   Widget build(BuildContext context) {
     if (extent <= 0.5) return const SizedBox.shrink();
 
-    // 高斯模糊叠加时方差相加，单层取 sigma/sqrt(layers)，叠满后接近目标强度
     final stepSigma = sigma / math.sqrt(layers);
 
     return IgnorePointer(

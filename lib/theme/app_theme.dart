@@ -232,14 +232,15 @@ class AppTheme {
   static const double radiusRound = 999.0;
 
   // ============ 动效系统 ============
-  // WinUI 3 动效：按下即时反馈（~83ms）、悬停/状态切换 150ms、展开折叠 250ms，
-  // 统一使用 Fluent 标准缓动曲线（KeySpline 0.1, 0.9, 0.2, 1.0）
-  static const Duration motionPress = Duration(milliseconds: 83);
-  static const Duration motionFast = Duration(milliseconds: 150);
-  static const Duration motionNormal = Duration(milliseconds: 250);
-  static const Duration motionSlow = Duration(milliseconds: 350);
-  static const Curve motionStandard = Cubic(0.1, 0.9, 0.2, 1.0);
-  static const Curve motionAccelerate = Cubic(0.7, 0.0, 1.0, 0.5);
+  // 采用帧分布均匀的平滑减速曲线（Cubic 0.22, 1.0, 0.36, 1.0）：
+  // 旧版 Cubic(0.1, 0.9, 0.2, 1.0) 初速度达 9x，在 150~220ms 短动画中前 2 帧就跳完 75% 位移，
+  // 视觉上像丢了中间帧的瞬移抖动；新曲线在 60Hz/120Hz/144Hz 下均有饱满连续的中间过渡帧。
+  static const Duration motionPress = Duration(milliseconds: 110);
+  static const Duration motionFast = Duration(milliseconds: 160);
+  static const Duration motionNormal = Duration(milliseconds: 240);
+  static const Duration motionSlow = Duration(milliseconds: 340);
+  static const Curve motionStandard = Cubic(0.22, 1.0, 0.36, 1.0);
+  static const Curve motionAccelerate = Cubic(0.4, 0.0, 1.0, 1.0);
 
   static bool get classicControlVisuals => _classicControlVisuals;
 

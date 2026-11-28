@@ -55,4 +55,14 @@ target_link_libraries(${BINARY_NAME} PRIVATE "advapi32.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.
-add_dependencies(${BINARY_NAME} flutter_assemble)
+add_executable(HanabiBrowserHost native_messaging/host.cpp)
+target_compile_features(HanabiBrowserHost PRIVATE cxx_std_17)
+target_link_libraries(HanabiBrowserHost PRIVATE advapi32)
+foreach(browser firefox chromium)
+  set(manifest "hanabi-${browser}.json")
+  add_custom_command(TARGET HanabiBrowserHost POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+      "${CMAKE_CURRENT_SOURCE_DIR}/native_messaging/${manifest}"
+      "$<TARGET_FILE_DIR:HanabiBrowserHost>/${manifest}")
+endforeach()
+add_dependencies(${BINARY_NAME} flutter_assemble HanabiBrowserHost)

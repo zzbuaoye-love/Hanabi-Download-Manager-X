@@ -1,23 +1,29 @@
-import 'package:fluent_ui/fluent_ui.dart' hide FluentIcons;
-import 'package:provider/provider.dart';
-import 'package:flutter/services.dart';
 import 'dart:async';
-import 'dart:convert';
-import 'dart:io';
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
+
+import 'package:fluent_ui/fluent_ui.dart' hide FluentIcons;
+import 'package:flutter/services.dart';
+import 'package:provider/provider.dart';
+
+import '../../../l10n/app_localizations.dart';
 import '../../../services/app_logger_service.dart';
-import '../../../services/download_failure_stats_service.dart';
 import '../../../services/client_config_service.dart';
 import '../../../services/developer_mode_service.dart';
+import '../../../services/download_failure_stats_service.dart';
 import '../../../services/native_render_log_service.dart';
-import '../../../widgets/folder_picker_dialog.dart';
-import '../../../l10n/app_localizations.dart';
 import '../../../theme/app_theme.dart';
 import '../../../utils/fluent_icons.dart';
-import '../../../utils/failure_reason_localizer.dart';
+import '../../../widgets/animated_notifications.dart';
+import '../../../widgets/fluent_interactions.dart';
 import '../../../widgets/safe_command_bar_button.dart';
+import '../../../widgets/scroll_edge_fade.dart';
 import '../../../widgets/smooth_scroll_wrapper.dart';
+import 'log_page/log_detail_panel.dart';
+import 'log_page/log_dialogs.dart';
+import 'log_page/log_export_service.dart';
+import 'log_page/log_failure_banner.dart';
+import 'log_page/log_palette.dart';
+import 'log_page/log_row_tile.dart';
+import 'log_page/log_toolbar.dart';
 
 /// 自定义正则规则
 class CustomRegexRule {
@@ -104,6 +110,7 @@ class _CurrentLogViewSnapshot {
   final List<LogEntry> logs;
   final List<LogDisplayItem> groupedLogs;
   final LogStats stats;
+  final int totalVisibleBeforeSearch;
 
   const _CurrentLogViewSnapshot({
     required this.version,
@@ -111,12 +118,21 @@ class _CurrentLogViewSnapshot {
     required this.logs,
     required this.groupedLogs,
     required this.stats,
+    required this.totalVisibleBeforeSearch,
   });
 }
 
 enum _LogViewMode {
   current,
   full,
+}
+
+class _FocusSearchIntent extends Intent {
+  const _FocusSearchIntent();
+}
+
+class _EscapeInspectorIntent extends Intent {
+  const _EscapeInspectorIntent();
 }
 
 class LogPage extends StatefulWidget {
@@ -130,38 +146,68 @@ class _LogPageState extends State<LogPage> {
   _LogViewMode _activeLogView = _LogViewMode.current;
   LogLevel? _filterLevel;
   String? _filterSource;
-  Set<String> _filterTags = {};
+  Set<String> _filterTags = <String>{};
+  bool _bookmarksOnly = false;
   String _searchQuery = '';
   bool _autoScroll = true;
+  bool _pausedByScroll = false;
+  int _pausedBaselineLogCount = 0;
+  int _lastScrolledVersion = -1;
   bool _useRegexSearch = false;
   bool _showStats = true;
   bool _showFailureStats = true;
-  bool _isFailureStatsExpanded = true;
+  bool _isFailureStatsExpanded = false;
   bool _showRenderLogs = false;
+  LogDisplayDensity _density = LogDisplayDensity.compact;
+  bool _wrapLines = true;
+  LogInspectTarget? _inspectTarget;
+
   final ScrollController _scrollController =
       createSmoothScrollController(config: SmoothScrollConfig.fast);
   final ScrollController _fullLogScrollController =
       createSmoothScrollController(config: SmoothScrollConfig.fast);
   final TextEditingController _searchController = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
+  final FocusNode _pageFocusNode = FocusNode(debugLabel: 'log_page_root');
+
   Future<List<String>>? _fullLogLinesFuture;
   int _fullLogVersion = -1;
   Timer? _fullLogRefreshTimer;
   int _scheduledFullLogVersion = -1;
+
   _CurrentLogViewSnapshot? _currentLogSnapshot;
   List<String>? _lastFullLogSourceLines;
   String _lastFullLogSearchQuery = '';
   bool _lastFullLogRegexMode = false;
   bool _lastFullLogShowRenderLogs = false;
   List<String> _cachedFullLogSearchResult = const [];
-  String _highlightCacheSignature = '';
-  List<_CompiledHighlightRule> _compiledBuiltinHighlightRules = const [];
-  List<_CompiledHighlightRule> _compiledCustomHighlightRules = const [];
-  RegExp? _compiledSearchHighlightRegex;
-  final Map<String, List<_HighlightMatch>> _highlightMatchCache = {};
 
-  // 内置正则表达式（用于去重）
+  String _highlightCacheSignature = '';
+  List<LogCompiledHighlightRule> _compiledBuiltinHighlightRules = const [];
+  List<LogCompiledHighlightRule> _compiledCustomHighlightRules = const [];
+  RegExp? _compiledSearchHighlightRegex;
+  String? _searchRegexError;
+  final Map<String, List<LogHighlightMatch>> _highlightMatchCache = {};
+
+  final Map<int, String> _dedupCache = {};
+  int _dedupCacheVersion = -1;
+
+  DateTime? _startTime;
+  DateTime? _endTime;
+
+  final Set<String> _bookmarkedIds = {};
+  final Set<String> _expandedGroupIds = {};
+  List<CustomRegexRule> _customRules = [];
+
+  final Map<LogHighlightType, bool> _builtinRuleEnabled = {
+    for (final type in LogHighlightType.values)
+      if (type != LogHighlightType.custom) type: true,
+  };
+
+  // 内置去重与解析正则
   final RegExp _logPrefixRegex = RegExp(
-      r'^\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2}[.,]\d{3}\s-\s.*?\s-\s[A-Z]+\s-\s');
+    r'^\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2}[.,]\d{3}\s-\s.*?\s-\s[A-Z]+\s-\s',
+  );
   final RegExp _fullLogLineRegex = RegExp(
     r'^\[([^\]]+)\]\s*\[(DEBUG|INFO|WARN|WARNING|ERROR)\]\s*\[([^\]]+)\]\s*(.*)$',
   );
@@ -185,157 +231,60 @@ class _LogPageState extends State<LogPage> {
       RegExp(r'\b\d+(\.\d+)?\s*(ms|s|秒|毫秒)\b', caseSensitive: false);
   final RegExp _windowSizeRegex = RegExp(r'\b\d+x\d+\b');
 
-  // 内置高亮规则（始终启用）
-  List<_BuiltinHighlightRule> get _builtinRules => [
-        // URL 高亮
-        _BuiltinHighlightRule(
-          name: t.logRuleUrl,
-          pattern: r'https?://[^\s<>"{}|\\^`\[\]]+',
-          color: const Color(0xFF60CDFF),
-          type: _HighlightType.url,
-        ),
-        // 文件路径 (Windows)
-        _BuiltinHighlightRule(
-          name: t.logRuleFilePath,
-          pattern: r'[A-Za-z]:\\[^\s<>"{}|*?]+',
-          color: const Color(0xFF89D185),
-          type: _HighlightType.path,
-        ),
-        // 文件路径 (Unix)
-        _BuiltinHighlightRule(
-          name: t.logRuleFilePath,
-          pattern: r'(?<!\w)/(?:[\w.-]+/)+[\w.-]+',
-          color: const Color(0xFF89D185),
-          type: _HighlightType.path,
-        ),
-        // IP 地址（含端口）
-        _BuiltinHighlightRule(
-          name: t.logRuleIpAddress,
-          pattern: r'\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?::\d{1,5})?\b',
-          color: const Color(0xFFDCDCAA),
-          type: _HighlightType.ip,
-        ),
-        // 数值（带单位：大小、速度、时间、百分比）
-        _BuiltinHighlightRule(
-          name: t.logRuleNumber,
-          pattern:
-              r'\b\d+(?:\.\d+)?\s*(?:KB/s|MB/s|GB/s|KB|MB|GB|TB|B|ms|s|秒|毫秒|%)\b',
-          color: const Color(0xFFB5CEA8),
-          type: _HighlightType.number,
-        ),
-        // 任务ID / Hash
-        _BuiltinHighlightRule(
-          name: t.logRuleIdHash,
-          pattern: r'\b[a-f0-9]{8,32}\b',
-          color: const Color(0xFFCE9178),
-          type: _HighlightType.id,
-        ),
-        // 错误关键词
-        _BuiltinHighlightRule(
-          name: t.logRuleError,
-          pattern:
-              r'\b(?:error|failed|failure|exception|critical|fatal|crash|panic|错误|失败|异常|崩溃)\b',
-          color: const Color(0xFFFF6B6B),
-          type: _HighlightType.error,
-        ),
-        // 成功关键词
-        _BuiltinHighlightRule(
-          name: t.logRuleSuccess,
-          pattern:
-              r'\b(?:success(?:ful(?:ly)?)?|completed|done|passed|healthy|ok|成功|完成|通过|健康)\b',
-          color: const Color(0xFF6CCB5F),
-          type: _HighlightType.success,
-        ),
-        // 警告关键词
-        _BuiltinHighlightRule(
-          name: t.logRuleWarning,
-          pattern: r'\b(?:warning|warn|timeout|retry|retrying|注意|警告|超时|重试)\b',
-          color: const Color(0xFFFFB900),
-          type: _HighlightType.warning,
-        ),
-        // HTTP 方法
-        _BuiltinHighlightRule(
-          name: t.logRuleHttpMethod,
-          pattern: r'\b(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\b',
-          color: const Color(0xFF569CD6),
-          type: _HighlightType.httpMethod,
-        ),
-        // HTTP 状态码（仅在上下文中匹配，避免误匹配普通数字）
-        _BuiltinHighlightRule(
-          name: t.logRuleHttpStatus,
-          pattern: r'(?:status|HTTP|响应)\s*[:=]?\s*[1-5]\d{2}\b',
-          color: const Color(0xFFD7BA7D),
-          type: _HighlightType.httpStatus,
-        ),
-        // 时间戳
-        _BuiltinHighlightRule(
-          name: t.logRuleTime,
-          pattern: r'\b\d{2}:\d{2}:\d{2}(?:[.,]\d{3})?\b',
-          color: const Color(0xFF9CDCFE),
-          type: _HighlightType.time,
-        ),
-        // 步骤指示器 [1/4] [2/4] 等
-        _BuiltinHighlightRule(
-          name: t.logRuleStep,
-          pattern: r'\[\d+/\d+\]',
-          color: const Color(0xFFD4A0FF),
-          type: _HighlightType.step,
-        ),
-        // 进程 PID
-        _BuiltinHighlightRule(
-          name: t.logRulePid,
-          pattern: r'\bPID[:=\s]*\d+\b',
-          color: const Color(0xFF9CDCFE),
-          type: _HighlightType.pid,
-        ),
-        // 键值对 key=value / key: value（限制 key 长度避免回溯）
-        _BuiltinHighlightRule(
-          name: t.logRuleKeyValue,
-          pattern: r'\b\w{1,30}\s*=\s*(?:"[^"]{0,100}"|\S{1,100})',
-          color: const Color(0xFFCE9178),
-          type: _HighlightType.keyValue,
-        ),
-      ];
-
-  // 内置规则启用状态
-  final Map<_HighlightType, bool> _builtinRuleEnabled = {
-    _HighlightType.url: true,
-    _HighlightType.path: true,
-    _HighlightType.ip: true,
-    _HighlightType.number: true,
-    _HighlightType.id: false, // 默认关闭，避免太多高亮
-    _HighlightType.error: true,
-    _HighlightType.success: true,
-    _HighlightType.warning: true,
-    _HighlightType.httpMethod: true,
-    _HighlightType.httpStatus: false, // 默认关闭
-    _HighlightType.time: false, // 默认关闭
-    _HighlightType.step: true,
-    _HighlightType.pid: false, // 默认关闭
-    _HighlightType.keyValue: false, // 默认关闭，避免太多高亮
-  };
-
-  // 状态管理
-  final Set<String> _expandedGroupIds = {};
-  final Set<String> _bookmarkedIds = {};
-
-  // 去重归一化缓存（message hashCode -> normalized string）
-  final Map<int, String> _dedupCache = {};
-  int _dedupCacheVersion = -1;
-
-  // 自定义正则规则（从配置加载）
-  List<CustomRegexRule> _customRules = [];
-
-  // 时间范围筛选
-  DateTime? _startTime;
-  DateTime? _endTime;
-
   AppLocalizations get t => AppLocalizations.of(context)!;
+
+  bool get _isLiveFollowing => _autoScroll && !_pausedByScroll;
 
   @override
   void initState() {
     super.initState();
+    _scrollController.addListener(_handleCurrentScroll);
+    _fullLogScrollController.addListener(_handleFullLogScroll);
     _loadConfig();
+  }
+
+  @override
+  void dispose() {
+    _fullLogRefreshTimer?.cancel();
+    _scrollController.removeListener(_handleCurrentScroll);
+    _fullLogScrollController.removeListener(_handleFullLogScroll);
+    _scrollController.dispose();
+    _fullLogScrollController.dispose();
+    _searchController.dispose();
+    _searchFocusNode.dispose();
+    _pageFocusNode.dispose();
+    super.dispose();
+  }
+
+  void _handleCurrentScroll() {
+    if (_activeLogView != _LogViewMode.current) return;
+    _updateScrollFollowState(_scrollController);
+  }
+
+  void _handleFullLogScroll() {
+    if (_activeLogView != _LogViewMode.full) return;
+    _updateScrollFollowState(_fullLogScrollController);
+  }
+
+  void _updateScrollFollowState(ScrollController controller) {
+    if (!controller.hasClients || !mounted) return;
+    final pos = controller.position;
+    if (!pos.hasContentDimensions) return;
+    final distanceToBottom = pos.maxScrollExtent - pos.pixels;
+    final nearBottom = distanceToBottom <= 48;
+
+    if (!nearBottom && !_pausedByScroll) {
+      final baseline = context.read<AppLoggerService>().logCount;
+      setState(() {
+        _pausedByScroll = true;
+        _pausedBaselineLogCount = baseline;
+      });
+    } else if (nearBottom && _pausedByScroll) {
+      setState(() {
+        _pausedByScroll = false;
+        _pausedBaselineLogCount = 0;
+      });
+    }
   }
 
   Future<void> _loadConfig() async {
@@ -343,6 +292,7 @@ class _LogPageState extends State<LogPage> {
     final rules = config.getLogRegexRules();
     final builtinStates = config.getLogBuiltinRuleStates();
 
+    if (!mounted) return;
     setState(() {
       _customRules = rules
           .map((r) => CustomRegexRule(
@@ -361,17 +311,13 @@ class _LogPageState extends State<LogPage> {
         unawaited(NativeRenderLogService().start(force: true));
       }
 
-      // 恢复内置规则启用状态
       for (final entry in builtinStates.entries) {
-        try {
-          final type = _HighlightType.values.firstWhere(
-            (t) => t.name == entry.key,
-            orElse: () => _HighlightType.custom,
-          );
-          if (type != _HighlightType.custom) {
-            _builtinRuleEnabled[type] = entry.value;
-          }
-        } catch (_) {}
+        final matched = LogHighlightType.values.where(
+          (type) => type.name == entry.key && type != LogHighlightType.custom,
+        );
+        if (matched.isNotEmpty) {
+          _builtinRuleEnabled[matched.first] = entry.value;
+        }
       }
     });
   }
@@ -386,7 +332,6 @@ class _LogPageState extends State<LogPage> {
               'color': r.highlightColor?.toARGB32() ?? 0xFF60CDFF,
             })
         .toList();
-
     await config.saveLogRegexRules(rules);
   }
 
@@ -404,11 +349,8 @@ class _LogPageState extends State<LogPage> {
       _showRenderLogs = value;
       _lastFullLogSourceLines = null;
       _cachedFullLogSearchResult = const [];
-
       if (!value) {
-        if (_filterSource == 'Render') {
-          _filterSource = null;
-        }
+        if (_filterSource == 'Render') _filterSource = null;
         _filterTags.remove('Render');
       }
     });
@@ -421,36 +363,255 @@ class _LogPageState extends State<LogPage> {
     }
   }
 
-  bool _shouldShowLogEntry(LogEntry entry) {
-    return _showRenderLogs || entry.source != 'Render';
-  }
+  void _toggleLiveFollow() {
+    final controller = _activeLogView == _LogViewMode.current
+        ? _scrollController
+        : _fullLogScrollController;
 
-  bool _shouldShowFullLogLine(String line) {
-    if (_showRenderLogs) {
-      return true;
+    if (_pausedByScroll) {
+      setState(() {
+        _autoScroll = true;
+        _pausedByScroll = false;
+        _pausedBaselineLogCount = 0;
+      });
+      context.read<ClientConfigService>().setLogAutoScroll(true);
+      _scrollToBottom(controller, force: true);
+      return;
     }
 
+    final next = !_autoScroll;
+    setState(() {
+      _autoScroll = next;
+      if (next) {
+        _pausedByScroll = false;
+        _pausedBaselineLogCount = 0;
+      }
+    });
+    context.read<ClientConfigService>().setLogAutoScroll(next);
+    if (next) {
+      _scrollToBottom(controller, force: true);
+    }
+  }
+
+  void _scrollToBottom(ScrollController target, {bool force = false}) {
+    if ((!force && !_isLiveFollowing) || !target.hasClients) return;
+    final pos = target.position;
+    if (!pos.hasContentDimensions) return;
+    if (pos.maxScrollExtent <= 0) return;
+
+    target.animateTo(
+      pos.maxScrollExtent,
+      duration: const Duration(milliseconds: 240),
+      curve: AppTheme.motionStandard,
+    );
+  }
+
+  bool _shouldShowLogEntry(LogEntry entry) =>
+      _showRenderLogs || entry.source != 'Render';
+
+  bool _shouldShowFullLogLine(String line) {
+    if (_showRenderLogs) return true;
     final match = _fullLogLineRegex.firstMatch(line);
     if (match != null) {
       return (match.group(3)?.trim() ?? '') != 'Render';
     }
-
     return !line.contains('[Render]');
   }
 
-  @override
-  void dispose() {
-    _fullLogRefreshTimer?.cancel();
-    _scrollController.dispose();
-    _fullLogScrollController.dispose();
-    _searchController.dispose();
-    super.dispose();
+  String _entryBookmarkId(LogEntry entry) =>
+      '${entry.timestamp.millisecondsSinceEpoch}_${entry.message.hashCode}';
+
+  String _stripLogPrefix(String message) =>
+      message.replaceFirst(_logPrefixRegex, '').trim();
+
+  String _cachedNormalizeForDedup(LogEntry entry, int logVersion) {
+    if (_dedupCacheVersion != logVersion) {
+      _dedupCache.clear();
+      _dedupCacheVersion = logVersion;
+    }
+    final key = entry.message.hashCode ^ entry.source.hashCode;
+    return _dedupCache.putIfAbsent(
+      key,
+      () => _normalizeForDedup(entry.message),
+    );
   }
 
-  // 计算日志统计
-  LogStats _calculateStats(List<LogEntry> logs, List<LogDisplayItem> grouped) {
-    int debug = 0, info = 0, warning = 0, error = 0;
-    for (var log in logs) {
+  String _normalizeForDedup(String message) {
+    var msg = _stripLogPrefix(message);
+    msg = msg.replaceAll(_portRegex, r'\1<PORT>');
+    msg = msg.replaceAll(_threadRegex, r'\1<N>');
+    msg = msg.replaceAll(_segmentRegex, r'\1<N>');
+    msg = msg.replaceAll(_taskIdRegex, '<TASK_ID>');
+    msg = msg.replaceAll(_progressRegex, '<PROGRESS>');
+    msg = msg.replaceAll(_speedRegex, '<SPEED>');
+    msg = msg.replaceAll(_durationRegex, '<DURATION>');
+    msg = msg.replaceAll(_sizeRegex, '<SIZE>');
+    msg = msg.replaceAll(_timestampRegex, '<TIME>');
+    msg = msg.replaceAll(_pidRegex, 'PID:<N>');
+    msg = msg.replaceAll(_attemptRegex, r'\1 <N>');
+    msg = msg.replaceAll(_windowSizeRegex, '<WxH>');
+    return msg;
+  }
+
+  List<LogDisplayItem> _groupLogs(List<LogEntry> logs, int logVersion) {
+    if (logs.isEmpty) return const [];
+
+    final grouped = <LogDisplayItem>[];
+    var i = 0;
+
+    while (i < logs.length) {
+      var bestPatternLength = 0;
+      var bestRepeatCount = 1;
+
+      for (var len = 1; len <= 5 && i + len <= logs.length; len++) {
+        var currentCount = 1;
+        var checkIndex = i + len;
+
+        while (checkIndex + len <= logs.length) {
+          var matches = true;
+          for (var k = 0; k < len; k++) {
+            final original = logs[i + k];
+            final candidate = logs[checkIndex + k];
+            if (_cachedNormalizeForDedup(original, logVersion) !=
+                    _cachedNormalizeForDedup(candidate, logVersion) ||
+                original.level != candidate.level ||
+                original.source != candidate.source) {
+              matches = false;
+              break;
+            }
+          }
+
+          if (matches) {
+            currentCount++;
+            checkIndex += len;
+          } else {
+            break;
+          }
+        }
+
+        if (currentCount > 1 &&
+            len * currentCount > bestPatternLength * bestRepeatCount) {
+          bestPatternLength = len;
+          bestRepeatCount = currentCount;
+        }
+      }
+
+      if (bestPatternLength > 0) {
+        final patternLogs = logs.sublist(i, i + bestPatternLength);
+        final allRepeatedGroups = <List<LogEntry>>[
+          for (var k = 0; k < bestRepeatCount; k++)
+            logs.sublist(
+              i + k * bestPatternLength,
+              i + (k + 1) * bestPatternLength,
+            ),
+        ];
+
+        final item = LogDisplayItem(
+          patternLogs,
+          count: bestRepeatCount,
+          repeatedLogs: allRepeatedGroups,
+        );
+        item.isExpanded = _expandedGroupIds.contains(item.id);
+        grouped.add(item);
+        i += bestPatternLength * bestRepeatCount;
+      } else {
+        grouped.add(LogDisplayItem([logs[i]], count: 1));
+        i++;
+      }
+    }
+
+    return grouped;
+  }
+
+  /// 应用除级别外的基础筛选，供级别胶囊显示准确的跨级别计数
+  List<LogEntry> _applyNonLevelFilters(
+    List<LogEntry> sourceLogs, {
+    bool includeSearch = true,
+  }) {
+    var logs = sourceLogs.where(_shouldShowLogEntry).toList();
+
+    if (_startTime != null) {
+      logs = logs.where((l) => l.timestamp.isAfter(_startTime!)).toList();
+    }
+    if (_endTime != null) {
+      logs = logs.where((l) => l.timestamp.isBefore(_endTime!)).toList();
+    }
+
+    if (_filterTags.isNotEmpty) {
+      logs = logs.where((l) => _filterTags.contains(l.source)).toList();
+    } else if (_filterSource != null) {
+      const appTagNames = {'App', 'Update', 'PopupTest'};
+      const systemTagNames = {'Console', 'Zone'};
+      if (_filterSource == 'Kernel') {
+        logs = logs
+            .where((l) =>
+                !appTagNames.contains(l.source) &&
+                !systemTagNames.contains(l.source))
+            .toList();
+      } else if (_filterSource == 'App') {
+        logs = logs.where((l) => appTagNames.contains(l.source)).toList();
+      } else if (_filterSource == 'System') {
+        logs = logs.where((l) => systemTagNames.contains(l.source)).toList();
+      } else {
+        logs = logs.where((l) => l.source == _filterSource).toList();
+      }
+    }
+
+    if (_bookmarksOnly) {
+      logs = logs
+          .where((l) => _bookmarkedIds.contains(_entryBookmarkId(l)))
+          .toList();
+    }
+
+    if (includeSearch && _searchQuery.isNotEmpty) {
+      if (_useRegexSearch) {
+        try {
+          final regex = RegExp(_searchQuery, caseSensitive: false);
+          logs = logs
+              .where(
+                (l) => regex.hasMatch(l.message) || regex.hasMatch(l.source),
+              )
+              .toList();
+        } catch (_) {
+          final q = _searchQuery.toLowerCase();
+          logs = logs
+              .where(
+                (l) =>
+                    l.message.toLowerCase().contains(q) ||
+                    l.source.toLowerCase().contains(q),
+              )
+              .toList();
+        }
+      } else {
+        final q = _searchQuery.toLowerCase();
+        logs = logs
+            .where(
+              (l) =>
+                  l.message.toLowerCase().contains(q) ||
+                  l.source.toLowerCase().contains(q),
+            )
+            .toList();
+      }
+    }
+
+    return logs;
+  }
+
+  List<LogEntry> _applyActiveFilters(List<LogEntry> sourceLogs) {
+    final base = _applyNonLevelFilters(sourceLogs);
+    if (_filterLevel == null) return base;
+    return base.where((l) => l.level == _filterLevel).toList();
+  }
+
+  LogStats _calculateStats(
+    List<LogEntry> baseLogs,
+    List<LogDisplayItem> grouped,
+  ) {
+    var debug = 0;
+    var info = 0;
+    var warning = 0;
+    var error = 0;
+    for (final log in baseLogs) {
       switch (log.level) {
         case LogLevel.debug:
           debug++;
@@ -467,7 +628,7 @@ class _LogPageState extends State<LogPage> {
       }
     }
     return LogStats(
-      total: logs.length,
+      total: baseLogs.length,
       debug: debug,
       info: info,
       warning: warning,
@@ -476,245 +637,34 @@ class _LogPageState extends State<LogPage> {
     );
   }
 
-  void _scrollToBottom([ScrollController? controller]) {
-    final target = controller ?? _scrollController;
-    if (_autoScroll && target.hasClients) {
-      target.animateTo(
-        target.position.maxScrollExtent,
-        duration: const Duration(milliseconds: 300),
-        curve: Curves.easeOut,
-      );
-    }
-  }
-
-  String _stripLogPrefix(String message) {
-    return message.replaceFirst(_logPrefixRegex, '').trim();
-  }
-
-  String _cachedNormalizeForDedup(LogEntry entry, int logVersion) {
-    // 版本变化时清空缓存
-    if (_dedupCacheVersion != logVersion) {
-      _dedupCache.clear();
-      _dedupCacheVersion = logVersion;
-    }
-    final key = entry.message.hashCode ^ entry.source.hashCode;
-    return _dedupCache.putIfAbsent(
-        key, () => _normalizeForDedup(entry.message));
-  }
-
-  String _normalizeForDedup(String message) {
-    String msg = _stripLogPrefix(message);
-    // 替换端口号
-    msg = msg.replaceAll(_portRegex, r'\1<PORT>');
-    // 替换线程编号
-    msg = msg.replaceAll(_threadRegex, r'\1<N>');
-    // 替换分段编号
-    msg = msg.replaceAll(_segmentRegex, r'\1<N>');
-    // 替换任务ID
-    msg = msg.replaceAll(_taskIdRegex, '<TASK_ID>');
-    // 替换进度百分比
-    msg = msg.replaceAll(_progressRegex, '<PROGRESS>');
-    // 替换下载速度（必须在文件大小之前，否则 KB/s 会被匹配为 KB）
-    msg = msg.replaceAll(_speedRegex, '<SPEED>');
-    // 替换耗时（必须在文件大小之前，否则 s 会被匹配）
-    msg = msg.replaceAll(_durationRegex, '<DURATION>');
-    // 替换文件大小
-    msg = msg.replaceAll(_sizeRegex, '<SIZE>');
-    // 替换时间戳
-    msg = msg.replaceAll(_timestampRegex, '<TIME>');
-    // 替换 PID
-    msg = msg.replaceAll(_pidRegex, 'PID:<N>');
-    // 替换尝试次数
-    msg = msg.replaceAll(_attemptRegex, r'\1 <N>');
-    // 替换窗口尺寸
-    msg = msg.replaceAll(_windowSizeRegex, '<WxH>');
-    return msg;
-  }
-
-  List<LogDisplayItem> _groupLogs(List<LogEntry> logs, int logVersion) {
-    if (logs.isEmpty) return [];
-
-    final List<LogDisplayItem> grouped = [];
-    int i = 0;
-
-    while (i < logs.length) {
-      int bestPatternLength = 0;
-      int bestRepeatCount = 1;
-
-      // 尝试查找重复模式，长度从1到5
-      for (int len = 1; len <= 5 && i + len <= logs.length; len++) {
-        // 检查当前长度为len的模式是否重复
-        int currentCount = 1;
-        int checkIndex = i + len;
-
-        while (checkIndex + len <= logs.length) {
-          bool matches = true;
-          for (int k = 0; k < len; k++) {
-            final original = logs[i + k];
-            final candidate = logs[checkIndex + k];
-
-            // 使用缓存的标准化消息进行比较
-            final originalMsg = _cachedNormalizeForDedup(original, logVersion);
-            final candidateMsg =
-                _cachedNormalizeForDedup(candidate, logVersion);
-
-            if (originalMsg != candidateMsg ||
-                original.level != candidate.level ||
-                original.source != candidate.source) {
-              matches = false;
-              break;
-            }
-          }
-
-          if (matches) {
-            currentCount++;
-            checkIndex += len;
-          } else {
-            break;
-          }
-        }
-
-        if (currentCount > 1) {
-          int currentTotalLen = len * currentCount;
-          int bestTotalLen = bestPatternLength * bestRepeatCount;
-
-          if (currentTotalLen > bestTotalLen) {
-            bestPatternLength = len;
-            bestRepeatCount = currentCount;
-          }
-        }
-      }
-
-      if (bestPatternLength > 0) {
-        // 发现重复模式
-        final patternLogs = logs.sublist(i, i + bestPatternLength);
-
-        // 收集所有重复的日志组
-        List<List<LogEntry>> allRepeatedGroups = [];
-        for (int k = 0; k < bestRepeatCount; k++) {
-          int startIndex = i + k * bestPatternLength;
-          allRepeatedGroups
-              .add(logs.sublist(startIndex, startIndex + bestPatternLength));
-        }
-
-        final item = LogDisplayItem(
-          patternLogs,
-          count: bestRepeatCount,
-          repeatedLogs: allRepeatedGroups,
-        );
-        item.isExpanded = _expandedGroupIds.contains(item.id);
-        grouped.add(item);
-        i += bestPatternLength * bestRepeatCount;
-      } else {
-        // 无重复
-        grouped.add(LogDisplayItem([logs[i]], count: 1));
-        i++;
-      }
-    }
-
-    return grouped;
-  }
-
-  List<LogEntry> _applyActiveFilters(List<LogEntry> sourceLogs) {
-    var logs = sourceLogs.where(_shouldShowLogEntry).toList();
-
-    if (_startTime != null) {
-      logs = logs.where((log) => log.timestamp.isAfter(_startTime!)).toList();
-    }
-    if (_endTime != null) {
-      logs = logs.where((log) => log.timestamp.isBefore(_endTime!)).toList();
-    }
-
-    if (_filterLevel != null) {
-      logs = logs.where((log) => log.level == _filterLevel).toList();
-    }
-
-    if (_filterTags.isNotEmpty) {
-      logs = logs.where((log) => _filterTags.contains(log.source)).toList();
-    } else if (_filterSource != null) {
-      const appTagNames = {'App', 'Update', 'PopupTest'};
-      const systemTagNames = {'Console', 'Zone'};
-      if (_filterSource == 'Kernel') {
-        logs = logs
-            .where((log) =>
-                !appTagNames.contains(log.source) &&
-                !systemTagNames.contains(log.source))
-            .toList();
-      } else if (_filterSource == 'App') {
-        logs = logs.where((log) => appTagNames.contains(log.source)).toList();
-      } else if (_filterSource == 'System') {
-        logs =
-            logs.where((log) => systemTagNames.contains(log.source)).toList();
-      } else {
-        logs = logs.where((log) => log.source == _filterSource).toList();
-      }
-    }
-
-    if (_searchQuery.isNotEmpty) {
-      if (_useRegexSearch) {
-        try {
-          final regex = RegExp(_searchQuery, caseSensitive: false);
-          logs = logs
-              .where(
-                (log) =>
-                    regex.hasMatch(log.message) || regex.hasMatch(log.source),
-              )
-              .toList();
-        } catch (_) {
-          logs = logs
-              .where(
-                (log) =>
-                    log.message
-                        .toLowerCase()
-                        .contains(_searchQuery.toLowerCase()) ||
-                    log.source
-                        .toLowerCase()
-                        .contains(_searchQuery.toLowerCase()),
-              )
-              .toList();
-        }
-      } else {
-        logs = logs
-            .where(
-              (log) =>
-                  log.message
-                      .toLowerCase()
-                      .contains(_searchQuery.toLowerCase()) ||
-                  log.source.toLowerCase().contains(_searchQuery.toLowerCase()),
-            )
-            .toList();
-      }
-    }
-
-    return logs;
-  }
-
   String _buildFilterSignature() {
     final tags = _filterTags.toList()..sort();
+    final expanded = _expandedGroupIds.toList()..sort();
+    final bookmarksSig = _bookmarksOnly ? '${_bookmarkedIds.length}' : 'all';
     return [
       _filterLevel?.name ?? '',
       _filterSource ?? '',
       tags.join('|'),
+      bookmarksSig,
       _searchQuery,
       _useRegexSearch ? 'regex' : 'plain',
       _showRenderLogs ? 'render-on' : 'render-off',
       _startTime?.millisecondsSinceEpoch.toString() ?? '',
       _endTime?.millisecondsSinceEpoch.toString() ?? '',
+      expanded.join(','),
     ].join('::');
   }
 
   String _buildHighlightCacheSignature() {
     final enabledBuiltinTypes = _builtinRuleEnabled.entries
-        .where((entry) => entry.value)
-        .map((entry) => entry.key.name)
+        .where((e) => e.value)
+        .map((e) => e.key.name)
         .toList()
       ..sort();
     final enabledCustomRules = _customRules
-        .where((rule) => rule.enabled)
-        .map((rule) =>
-            '${rule.name}|${rule.pattern}|${rule.highlightColor?.toARGB32() ?? 0}')
+        .where((r) => r.enabled)
+        .map((r) => '${r.name}|${r.pattern}|${r.highlightColor?.toARGB32() ?? 0}')
         .join('||');
-
     return [
       enabledBuiltinTypes.join(','),
       _useRegexSearch ? 'regex' : 'plain',
@@ -725,105 +675,129 @@ class _LogPageState extends State<LogPage> {
 
   void _ensureHighlightCache() {
     final signature = _buildHighlightCacheSignature();
-    if (_highlightCacheSignature == signature) {
-      return;
-    }
+    if (_highlightCacheSignature == signature) return;
 
     _highlightCacheSignature = signature;
     _highlightMatchCache.clear();
-    final builtinRules = <_CompiledHighlightRule>[];
-    for (final rule in _builtinRules) {
-      if (_builtinRuleEnabled[rule.type] != true) {
-        continue;
-      }
+
+    final builtinRules = <LogCompiledHighlightRule>[];
+    for (final rule in LogPalette.builtinRules(t)) {
+      if (_builtinRuleEnabled[rule.type] != true) continue;
       try {
-        builtinRules.add(
-          _CompiledHighlightRule(
-            regex: RegExp(rule.pattern, caseSensitive: false),
-            color: rule.color,
-            type: rule.type,
-          ),
-        );
+        builtinRules.add(LogCompiledHighlightRule(
+          regex: RegExp(rule.pattern, caseSensitive: false),
+          type: rule.type,
+        ));
       } catch (_) {}
     }
     _compiledBuiltinHighlightRules = List.unmodifiable(builtinRules);
 
-    final customRules = <_CompiledHighlightRule>[];
-    for (final rule in _customRules.where((rule) => rule.enabled)) {
+    final customRules = <LogCompiledHighlightRule>[];
+    for (final rule in _customRules.where((r) => r.enabled)) {
       try {
-        customRules.add(
-          _CompiledHighlightRule(
-            regex: RegExp(rule.pattern, caseSensitive: false),
-            color: rule.highlightColor ?? AppTheme.accentLight,
-            type: _HighlightType.custom,
-          ),
-        );
+        customRules.add(LogCompiledHighlightRule(
+          regex: RegExp(rule.pattern, caseSensitive: false),
+          overrideColor: rule.highlightColor,
+          type: LogHighlightType.custom,
+        ));
       } catch (_) {}
     }
     _compiledCustomHighlightRules = List.unmodifiable(customRules);
 
+    _searchRegexError = null;
     if (_searchQuery.isEmpty) {
       _compiledSearchHighlightRegex = null;
       return;
     }
 
-    try {
-      _compiledSearchHighlightRegex = _useRegexSearch
-          ? RegExp(_searchQuery, caseSensitive: false)
-          : RegExp(RegExp.escape(_searchQuery), caseSensitive: false);
-    } catch (_) {
-      _compiledSearchHighlightRegex = null;
+    if (_useRegexSearch) {
+      try {
+        _compiledSearchHighlightRegex =
+            RegExp(_searchQuery, caseSensitive: false);
+      } catch (e) {
+        _searchRegexError = e is FormatException ? e.message : e.toString();
+        _compiledSearchHighlightRegex =
+            RegExp(RegExp.escape(_searchQuery), caseSensitive: false);
+      }
+    } else {
+      _compiledSearchHighlightRegex =
+          RegExp(RegExp.escape(_searchQuery), caseSensitive: false);
     }
   }
 
-  List<_HighlightMatch> _resolveHighlightMatches(String message) {
+  /// 缓存已排序、去重且上限受控的高亮匹配列表（彻底根除 fixed-length list 变异崩溃）
+  List<LogHighlightMatch> _resolveHighlightMatches(String message) {
     _ensureHighlightCache();
     final cached = _highlightMatchCache[message];
-    if (cached != null) {
-      return cached;
-    }
+    if (cached != null) return cached;
 
     if (_highlightMatchCache.length >= 2048) {
       _highlightMatchCache.clear();
     }
 
-    final matches = <_HighlightMatch>[];
+    final rawMatches = <LogHighlightMatch>[];
 
     for (final rule in _compiledBuiltinHighlightRules) {
-      for (final match in rule.regex.allMatches(message)) {
-        matches.add(_HighlightMatch(
-          start: match.start,
-          end: match.end,
-          color: rule.color,
-          type: rule.type,
-        ));
+      for (final m in rule.regex.allMatches(message)) {
+        if (m.start < m.end) {
+          rawMatches.add(LogHighlightMatch(
+            start: m.start,
+            end: m.end,
+            type: rule.type,
+          ));
+        }
       }
     }
 
     for (final rule in _compiledCustomHighlightRules) {
-      for (final match in rule.regex.allMatches(message)) {
-        matches.add(_HighlightMatch(
-          start: match.start,
-          end: match.end,
-          color: rule.color,
-          type: rule.type,
-        ));
+      for (final m in rule.regex.allMatches(message)) {
+        if (m.start < m.end) {
+          rawMatches.add(LogHighlightMatch(
+            start: m.start,
+            end: m.end,
+            overrideColor: rule.overrideColor,
+            type: rule.type,
+          ));
+        }
       }
     }
 
     final searchRegex = _compiledSearchHighlightRegex;
     if (searchRegex != null) {
-      for (final match in searchRegex.allMatches(message)) {
-        matches.add(_HighlightMatch(
-          start: match.start,
-          end: match.end,
-          color: AppTheme.statusWarning,
-          isSearch: true,
-        ));
+      for (final m in searchRegex.allMatches(message)) {
+        if (m.start < m.end) {
+          rawMatches.add(LogHighlightMatch(
+            start: m.start,
+            end: m.end,
+            isSearch: true,
+          ));
+        }
       }
     }
 
-    final frozen = List<_HighlightMatch>.unmodifiable(matches);
+    if (rawMatches.isEmpty) {
+      _highlightMatchCache[message] = const <LogHighlightMatch>[];
+      return const <LogHighlightMatch>[];
+    }
+
+    // 搜索高亮优先，其次按起点升序
+    rawMatches.sort((a, b) {
+      if (a.start != b.start) return a.start.compareTo(b.start);
+      if (a.isSearch && !b.isSearch) return -1;
+      if (!a.isSearch && b.isSearch) return 1;
+      return (b.end - b.start).compareTo(a.end - a.start);
+    });
+
+    final deduped = <LogHighlightMatch>[];
+    var lastEnd = 0;
+    for (final match in rawMatches) {
+      if (deduped.length >= 60) break;
+      if (match.start < lastEnd) continue;
+      deduped.add(match);
+      lastEnd = match.end;
+    }
+
+    final frozen = List<LogHighlightMatch>.unmodifiable(deduped);
     _highlightMatchCache[message] = frozen;
     return frozen;
   }
@@ -837,15 +811,23 @@ class _LogPageState extends State<LogPage> {
       return cached;
     }
 
-    final logs = _applyActiveFilters(logger.logs);
-    final groupedLogs = _groupLogs(logs, logger.version);
-    final stats = _calculateStats(logs, groupedLogs);
+    final totalBeforeSearch = _searchQuery.isEmpty
+        ? logger.logs.where(_shouldShowLogEntry).length
+        : _applyNonLevelFilters(logger.logs, includeSearch: false).length;
+    final baseLogs = _applyNonLevelFilters(logger.logs);
+    final levelFiltered = _filterLevel == null
+        ? baseLogs
+        : baseLogs.where((l) => l.level == _filterLevel).toList();
+    final groupedLogs = _groupLogs(levelFiltered, logger.version);
+    final stats = _calculateStats(baseLogs, groupedLogs);
+
     final snapshot = _CurrentLogViewSnapshot(
       version: logger.version,
       filterSignature: filterSignature,
-      logs: logs,
+      logs: levelFiltered,
       groupedLogs: groupedLogs,
       stats: stats,
+      totalVisibleBeforeSearch: totalBeforeSearch,
     );
     _currentLogSnapshot = snapshot;
     return snapshot;
@@ -855,27 +837,32 @@ class _LogPageState extends State<LogPage> {
     if (_fullLogLinesFuture != null && _fullLogVersion == logger.version) {
       return;
     }
-
     _fullLogVersion = logger.version;
     _fullLogLinesFuture = logger.readFullLogLines();
   }
 
   void _scheduleFullLogRefresh(AppLoggerService logger) {
-    if (_fullLogVersion == logger.version) {
-      return;
-    }
+    if (_fullLogVersion == logger.version) return;
     _scheduledFullLogVersion = logger.version;
     _fullLogRefreshTimer?.cancel();
     _fullLogRefreshTimer = Timer(const Duration(milliseconds: 350), () {
-      if (!mounted) {
-        return;
-      }
+      if (!mounted) return;
       setState(() {
         _fullLogVersion = _scheduledFullLogVersion;
         _fullLogLinesFuture = logger.readFullLogLines();
         _lastFullLogSourceLines = null;
         _cachedFullLogSearchResult = const [];
       });
+    });
+  }
+
+  void _refreshFullLogNow(AppLoggerService logger) {
+    _fullLogRefreshTimer?.cancel();
+    setState(() {
+      _fullLogVersion = logger.version;
+      _fullLogLinesFuture = logger.readFullLogLines();
+      _lastFullLogSourceLines = null;
+      _cachedFullLogSearchResult = const [];
     });
   }
 
@@ -887,25 +874,26 @@ class _LogPageState extends State<LogPage> {
       return _cachedFullLogSearchResult;
     }
 
-    List<String> filteredLines =
+    var filteredLines =
         lines.where(_shouldShowFullLogLine).toList(growable: false);
-    if (_searchQuery.isEmpty) {
-    } else if (_useRegexSearch) {
-      try {
-        final regex = RegExp(_searchQuery, caseSensitive: false);
-        filteredLines =
-            filteredLines.where(regex.hasMatch).toList(growable: false);
-      } catch (_) {
-        final query = _searchQuery.toLowerCase();
+    if (_searchQuery.isNotEmpty) {
+      if (_useRegexSearch) {
+        try {
+          final regex = RegExp(_searchQuery, caseSensitive: false);
+          filteredLines =
+              filteredLines.where(regex.hasMatch).toList(growable: false);
+        } catch (_) {
+          final q = _searchQuery.toLowerCase();
+          filteredLines = filteredLines
+              .where((line) => line.toLowerCase().contains(q))
+              .toList(growable: false);
+        }
+      } else {
+        final q = _searchQuery.toLowerCase();
         filteredLines = filteredLines
-            .where((line) => line.toLowerCase().contains(query))
+            .where((line) => line.toLowerCase().contains(q))
             .toList(growable: false);
       }
-    } else {
-      final query = _searchQuery.toLowerCase();
-      filteredLines = filteredLines
-          .where((line) => line.toLowerCase().contains(query))
-          .toList(growable: false);
     }
 
     _lastFullLogSourceLines = lines;
@@ -916,13 +904,55 @@ class _LogPageState extends State<LogPage> {
     return filteredLines;
   }
 
-  void _setActiveLogView(_LogViewMode mode) {
-    if (_activeLogView == mode) {
-      return;
-    }
+  _ParsedFullLogLine? _tryParseFullLogLine(String line) {
+    final match = _fullLogLineRegex.firstMatch(line);
+    if (match == null) return null;
+    final timestamp = DateTime.tryParse(match.group(1)!);
+    if (timestamp == null) return null;
 
+    final levelText = match.group(2)!.toUpperCase();
+    final level = switch (levelText) {
+      'DEBUG' => LogLevel.debug,
+      'WARNING' || 'WARN' => LogLevel.warning,
+      'ERROR' => LogLevel.error,
+      _ => LogLevel.info,
+    };
+
+    return _ParsedFullLogLine(
+      log: LogEntry(
+        timestamp: timestamp,
+        level: level,
+        source: match.group(3) ?? 'Unknown',
+        message: match.group(4) ?? '',
+      ),
+      preciseTimeText: '${timestamp.hour.toString().padLeft(2, '0')}:'
+          '${timestamp.minute.toString().padLeft(2, '0')}:'
+          '${timestamp.second.toString().padLeft(2, '0')}.'
+          '${timestamp.millisecond.toString().padLeft(3, '0')}',
+    );
+  }
+
+  String? _buildTimeRangeLabel() {
+    if (_startTime == null && _endTime == null) return null;
+    if (_startTime != null && _endTime == null) {
+      final diff = DateTime.now().difference(_startTime!);
+      if (diff.inMinutes <= 60) {
+        return t.logTimeRangeRecentMinutes(diff.inMinutes.clamp(1, 60));
+      }
+      if (diff.inHours <= 24) {
+        return t.logTimeRangeRecentHours(diff.inHours.clamp(1, 24));
+      }
+    }
+    return t.logTimeRangeLabel;
+  }
+
+  void _setActiveLogView(_LogViewMode mode) {
+    if (_activeLogView == mode) return;
     setState(() {
       _activeLogView = mode;
+      _pausedByScroll = false;
+      _pausedBaselineLogCount = 0;
+      _inspectTarget = null;
       if (mode == _LogViewMode.full) {
         _lastFullLogSourceLines = null;
         _cachedFullLogSearchResult = const [];
@@ -933,361 +963,206 @@ class _LogPageState extends State<LogPage> {
     });
   }
 
-  String _buildFilteredExportLabel() {
-    final summaryParts = <String>[];
-
-    if (_filterLevel != null) {
-      summaryParts.add(_filterLevel!.name.toUpperCase());
-    }
-    if (_filterTags.isNotEmpty) {
-      summaryParts.add(
-        _filterTags.length == 1
-            ? _filterTags.first
-            : t.logFilterTagCount(_filterTags.length),
-      );
-    } else if (_filterSource != null) {
-      summaryParts.add(_filterSource!);
-    }
-    if (_searchQuery.isNotEmpty) {
-      summaryParts.add('"$_searchQuery"');
-    }
-    if (_startTime != null || _endTime != null) {
-      summaryParts.add(t.logFilterTimeSelectedLabel);
-    }
-
-    if (summaryParts.isEmpty) {
-      return t.logArchiveExportFiltered;
-    }
-
-    final primary = summaryParts.first;
-    final suffix = summaryParts.length == 1
-        ? primary
-        : '$primary +${summaryParts.length - 1}';
-    return '${t.logArchiveExportFiltered} ($suffix)';
+  void _resetAllFilters() {
+    _searchController.clear();
+    setState(() {
+      _filterLevel = null;
+      _filterSource = null;
+      _filterTags.clear();
+      _bookmarksOnly = false;
+      _startTime = null;
+      _endTime = null;
+      _searchQuery = '';
+    });
   }
 
-  Future<String?> _pickExportDirectory(BuildContext context) async {
-    var initialPath = 'C:\\';
-    try {
-      initialPath = Directory.current.path;
-    } catch (_) {}
-
-    return showDialog<String>(
-      context: context,
-      barrierDismissible: true,
-      builder: (ctx) => FolderPickerDialog(initialPath: initialPath),
-    );
+  void _copyTextWithFeedback(String text) {
+    Clipboard.setData(ClipboardData(text: text));
+    final s = LogConsoleStrings.of(context);
+    NotificationManager.of(context)?.showSuccess(s.copiedToClipboard);
   }
 
-  String _buildExportTimestamp() {
-    return DateTime.now()
-        .toIso8601String()
-        .replaceAll(':', '-')
-        .split('.')
-        .first;
-  }
-
-  Future<void> _showExportSuccess(
-    BuildContext context,
-    String message,
-  ) async {
-    if (!mounted) {
-      return;
+  void _copyDisplayItem(LogDisplayItem item) {
+    final buffer = StringBuffer();
+    for (final log in item.logs) {
+      buffer.writeln(log.format(fullTimestamp: true));
     }
-
-    await showDialog(
-      context: context,
-      builder: (ctx) => ContentDialog(
-        title: Text(t.logExportSuccessTitle),
-        content: Text(message),
-        actions: [
-          Button(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(t.logDialogOk),
-          ),
-        ],
-      ),
-    );
+    if (item.count > 1) {
+      buffer.writeln(t.logContextRepeated(item.count));
+    }
+    _copyTextWithFeedback(buffer.toString().trimRight());
   }
 
-  Future<void> _showExportFailure(
-    BuildContext context,
-    Object error,
-  ) async {
-    if (!mounted) {
-      return;
-    }
-
-    await showDialog(
-      context: context,
-      builder: (ctx) => ContentDialog(
-        title: Text(t.logExportFailedTitle),
-        content: Text(t.logExportErrorMessage(error)),
-        actions: [
-          Button(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text(t.logDialogOk),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _exportLogEntries(
-    BuildContext context,
-    List<LogEntry> logs, {
-    required String fileStem,
-    bool includeSummaryHeader = true,
-    bool fullTimestamp = false,
-  }) async {
-    final selectedPath = await _pickExportDirectory(context);
-    if (selectedPath == null || !mounted) {
-      return;
-    }
-
-    try {
-      final timestamp = _buildExportTimestamp();
-      final file = File('$selectedPath\\${fileStem}_$timestamp.log');
-      final buffer = StringBuffer();
-
-      if (includeSummaryHeader) {
-        buffer.writeln(t.logExportFileHeader(timestamp));
-        buffer.writeln(t.logExportFileTotal(logs.length));
-        buffer.writeln('');
+  void _toggleBookmark(String id) {
+    setState(() {
+      if (_bookmarkedIds.contains(id)) {
+        _bookmarkedIds.remove(id);
+      } else {
+        _bookmarkedIds.add(id);
       }
+    });
+  }
 
-      for (final log in logs) {
-        buffer.writeln(log.format(fullTimestamp: fullTimestamp));
+  void _toggleGroupExpanded(String id) {
+    setState(() {
+      if (_expandedGroupIds.contains(id)) {
+        _expandedGroupIds.remove(id);
+      } else {
+        _expandedGroupIds.add(id);
       }
+    });
+  }
 
-      await file.writeAsString(buffer.toString());
-      await _showExportSuccess(
+  Future<void> _openSourceFilter() async {
+    final logger = context.read<AppLoggerService>();
+    final sourceCounts = <String, int>{};
+    for (final log in logger.logs) {
+      if (!_shouldShowLogEntry(log)) continue;
+      sourceCounts[log.source] = (sourceCounts[log.source] ?? 0) + 1;
+    }
+
+    final result = await showLogSourceFilterDialog(
+      context: context,
+      sourceCounts: sourceCounts,
+      initialFilterSource: _filterSource,
+      initialFilterTags: _filterTags,
+    );
+    if (result == null || !mounted) return;
+    setState(() {
+      _filterSource = result.filterSource;
+      _filterTags = result.filterTags;
+    });
+  }
+
+  Future<void> _openTimeRangeFilter() async {
+    final result = await showLogTimeRangeDialog(
+      context: context,
+      initialStartTime: _startTime,
+      initialEndTime: _endTime,
+    );
+    if (result == null || !mounted) return;
+    setState(() {
+      _startTime = result.startTime;
+      _endTime = result.endTime;
+    });
+  }
+
+  void _openRegexRules() {
+    showLogRegexRulesDialog(
+      context: context,
+      builtinRuleEnabled: _builtinRuleEnabled,
+      customRules: _customRules,
+      onToggleBuiltinRule: (type, enabled) {
+        setState(() => _builtinRuleEnabled[type] = enabled);
+        _saveBuiltinRuleStates();
+      },
+      onToggleCustomRule: (index, enabled) {
+        setState(() {
+          _customRules[index] = _customRules[index].copyWith(enabled: enabled);
+        });
+        _saveRegexRules();
+      },
+      onDeleteCustomRule: (index) {
+        setState(() => _customRules.removeAt(index));
+        _saveRegexRules();
+      },
+      onAddCustomRule: (rule) {
+        setState(() => _customRules.add(rule));
+        _saveRegexRules();
+      },
+    );
+  }
+
+  void _openArchiveDialog(bool showFullLogView) {
+    showLogArchiveDialog(
+      context: context,
+      showFullLogView: showFullLogView,
+      bookmarkCount: _bookmarkedIds.length,
+      onExportAll: () => LogExportHelper.exportLogEntries(
         context,
-        includeSummaryHeader
-            ? t.logExportSavedCountMessage(logs.length, file.path)
-            : t.logExportSavedMessage(file.path),
-      );
-    } catch (e) {
-      await _showExportFailure(context, e);
-    }
-  }
-
-  Future<void> _exportTextLines(
-    BuildContext context,
-    List<String> lines, {
-    required String fileStem,
-    bool includeSummaryHeader = true,
-  }) async {
-    final selectedPath = await _pickExportDirectory(context);
-    if (selectedPath == null || !mounted) {
-      return;
-    }
-
-    try {
-      final timestamp = _buildExportTimestamp();
-      final file = File('$selectedPath\\${fileStem}_$timestamp.log');
-      final buffer = StringBuffer();
-
-      if (includeSummaryHeader) {
-        buffer.writeln(t.logExportFileHeader(timestamp));
-        buffer.writeln(t.logExportFileTotal(lines.length));
-        buffer.writeln('');
-      }
-
-      for (final line in lines) {
-        buffer.writeln(line);
-      }
-
-      await file.writeAsString(buffer.toString());
-      await _showExportSuccess(
+        context.read<AppLoggerService>().logs,
+        fileStem: 'log_export',
+        includeSummaryHeader: false,
+      ),
+      onExportFiltered: () => LogExportHelper.exportLogEntries(
         context,
-        includeSummaryHeader
-            ? t.logExportSavedCountMessage(lines.length, file.path)
-            : t.logExportSavedMessage(file.path),
-      );
-    } catch (e) {
-      await _showExportFailure(context, e);
-    }
-  }
-
-  Future<void> _exportAllLogs(BuildContext context) async {
-    await _exportLogEntries(
-      context,
-      context.read<AppLoggerService>().logs,
-      fileStem: 'log_export',
-      includeSummaryHeader: false,
+        _applyActiveFilters(context.read<AppLoggerService>().logs),
+        fileStem: 'log_filtered',
+      ),
+      onExportFull: _exportFullLog,
+      onExportBookmarked: _exportBookmarkedLogs,
     );
   }
 
-  Future<void> _exportLogs(BuildContext context) async {
+  Future<void> _exportCurrentViewLogs() async {
     if (_activeLogView == _LogViewMode.full) {
-      await _exportFullLog(context);
+      await _exportFullLog();
       return;
     }
-
-    await _exportFilteredLogs(context);
+    await LogExportHelper.exportLogEntries(
+      context,
+      _applyActiveFilters(context.read<AppLoggerService>().logs),
+      fileStem: 'log_filtered',
+    );
   }
 
-  Future<void> _exportFullLog(BuildContext context) async {
+  Future<void> _exportFullLog() async {
     final logger = context.read<AppLoggerService>();
     final fullLogLines = await logger.readFullLogLines();
-    await _exportTextLines(
+    if (!mounted) return;
+    await LogExportHelper.exportTextLines(
       context,
       _applyFullLogSearch(fullLogLines),
       fileStem: 'log_full',
     );
   }
 
-  Future<void> _exportDiagnostics(BuildContext context) async {
-    String initialPath = 'C:\\';
-    try {
-      initialPath = Directory.current.path;
-    } catch (_) {}
-
-    final selectedPath = await showDialog<String>(
-      context: context,
-      barrierDismissible: true,
-      builder: (context) => FolderPickerDialog(
-        initialPath: initialPath,
-      ),
+  Future<void> _exportBookmarkedLogs() async {
+    final logger = context.read<AppLoggerService>();
+    final bookmarked = logger.logs
+        .where((l) => _bookmarkedIds.contains(_entryBookmarkId(l)))
+        .toList();
+    await LogExportHelper.exportLogEntries(
+      context,
+      bookmarked,
+      fileStem: 'log_bookmarked',
     );
+  }
 
-    if (selectedPath == null || !mounted) return;
+  Future<void> _confirmAndClearLogs() async {
+    final confirmed = await showLogClearConfirmDialog(context);
+    if (!confirmed || !mounted) return;
+    context.read<AppLoggerService>().clear();
+    setState(() {
+      _bookmarkedIds.clear();
+      _expandedGroupIds.clear();
+      _inspectTarget = null;
+      _pausedByScroll = false;
+      _pausedBaselineLogCount = 0;
+    });
+  }
 
-    try {
-      final timestamp = DateTime.now()
-          .toIso8601String()
-          .replaceAll(':', '-')
-          .split('.')
-          .first;
-      final exportRoot =
-          Directory(p.join(selectedPath, 'hanabi_diagnostics_$timestamp'));
-      final configDir = Directory(p.join(exportRoot.path, 'config'));
-      final logsDir = Directory(p.join(exportRoot.path, 'logs'));
+  void _searchByFailureReason(String reasonKey, String localizedLabel) {
+    final keyword = reasonKey.contains(':')
+        ? reasonKey.split(':').last
+        : switch (reasonKey) {
+            'timeout' => 'timeout|超时',
+            'connection' => 'connection|reset|refused|连接',
+            'dns' => 'dns|host lookup|解析',
+            'ssl' => 'ssl|certificate|handshake|证书',
+            'checksum' => 'checksum|corrupt|mismatch|校验',
+            'disk' => 'disk|space|permission|access denied|磁盘|权限',
+            'range' => 'range|416',
+            _ => localizedLabel,
+          };
 
-      await configDir.create(recursive: true);
-      await logsDir.create(recursive: true);
-
-      // 导出配置
-      final config = context.read<ClientConfigService>();
-      await config.exportAllConfigs(configDir.path);
-
-      // 额外导出内核配置（如存在）
-      final kernelConfigFile =
-          File(p.join(config.baseDir, 'kernel', 'config.json'));
-      if (await kernelConfigFile.exists()) {
-        await kernelConfigFile
-            .copy(p.join(configDir.path, 'kernel_config.json'));
-      }
-
-      // 导出日志文件
-      final docsDir = await getApplicationDocumentsDirectory();
-      final logDir =
-          Directory(p.join(docsDir.path, 'HanabiDownloadManagerX', 'logs'));
-      if (await logDir.exists()) {
-        await for (final entity in logDir.list()) {
-          if (entity is File) {
-            final name = p.basename(entity.path);
-            await entity.copy(p.join(logsDir.path, name));
-          }
-        }
-      } else {
-        final placeholder = File(p.join(logsDir.path, 'no_logs.txt'));
-        await placeholder.writeAsString('No log files found.');
-      }
-
-      final renderLogFile = await NativeRenderLogService().getRawLogFile();
-      if (await renderLogFile.exists()) {
-        await renderLogFile.copy(p.join(logsDir.path, 'window_render.log'));
-      }
-
-      final failureStats = context.read<DownloadFailureStatsService>();
-
-      // 导出错误码与失败记录
-      final reasonCounts = failureStats.reasonCounts.entries.map((entry) {
-        return {
-          'reason': entry.key,
-          'label': _localizedReason(entry.key),
-          'code': FailureReasonLocalizer.parseCode(entry.key),
-          'count': entry.value,
-        };
-      }).toList();
-
-      final errorRecords = failureStats.records.map((record) {
-        return {
-          'timestamp': record.timestamp.toIso8601String(),
-          'task_id': record.taskId,
-          'filename': record.filename,
-          'url': record.url,
-          'reason': record.reason,
-          'reason_label': _localizedReason(record.reason),
-          'reason_code': FailureReasonLocalizer.parseCode(record.reason),
-          'raw_error': record.rawError,
-          'download_core': record.downloadCore,
-        };
-      }).toList();
-
-      final errorPayload = {
-        'total_failures': failureStats.totalFailures,
-        'reason_counts': reasonCounts,
-        'records': errorRecords,
-      };
-
-      await File(p.join(exportRoot.path, 'errors.json')).writeAsString(
-        const JsonEncoder.withIndent('  ').convert(errorPayload),
-      );
-
-      // 生成摘要
-      final summary = StringBuffer()
-        ..writeln('Hanabi Download Manager X Diagnostics')
-        ..writeln('Export Time: $timestamp')
-        ..writeln('Total Failures: ${failureStats.totalFailures}');
-
-      if (failureStats.reasonCounts.isNotEmpty) {
-        summary.writeln('Failure Reasons:');
-        final sorted = failureStats.reasonCounts.entries.toList()
-          ..sort((a, b) => b.value.compareTo(a.value));
-        for (final entry in sorted) {
-          final label = _localizedReason(entry.key);
-          summary.writeln('- $label: ${entry.value}');
-        }
-      }
-
-      await File(p.join(exportRoot.path, 'summary.txt'))
-          .writeAsString(summary.toString());
-
-      if (mounted) {
-        showDialog(
-          context: context,
-          builder: (context) => ContentDialog(
-            title: Text(t.logExportSuccessTitle),
-            content: Text(t.logDiagnosticsSavedMessage(exportRoot.path)),
-            actions: [
-              Button(
-                onPressed: () => Navigator.pop(context),
-                child: Text(t.logDialogOk),
-              ),
-            ],
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        showDialog(
-          context: context,
-          builder: (context) => ContentDialog(
-            title: Text(t.logExportFailedTitle),
-            content: Text(t.logDiagnosticsExportFailedMessage(e)),
-            actions: [
-              Button(
-                onPressed: () => Navigator.pop(context),
-                child: Text(t.logDialogOk),
-              ),
-            ],
-          ),
-        );
-      }
-    }
+    final useRegex = keyword.contains('|');
+    _searchController.text = keyword;
+    setState(() {
+      _filterLevel = LogLevel.error;
+      _useRegexSearch = useRegex;
+      _searchQuery = keyword;
+    });
   }
 
   @override
@@ -1296,11 +1171,10 @@ class _LogPageState extends State<LogPage> {
         context.select<DeveloperModeService, bool>((s) => s.showFullLogView);
     final activeLogView =
         showFullLogView ? _activeLogView : _LogViewMode.current;
+
     if (!showFullLogView && _activeLogView != _LogViewMode.current) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) {
-          return;
-        }
+        if (!mounted) return;
         setState(() {
           _fullLogRefreshTimer?.cancel();
           _fullLogRefreshTimer = null;
@@ -1308,378 +1182,531 @@ class _LogPageState extends State<LogPage> {
         });
       });
     }
-    final isCurrentView = activeLogView == _LogViewMode.current;
 
-    return ScaffoldPage(
-      header: PageHeader(
-        title: Row(
-          children: [
-            Container(
-              width: 36,
-              height: 36,
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [
-                    AppTheme.accentPrimary.withValues(alpha: 0.2),
-                    AppTheme.accentPrimary.withValues(alpha: 0.1),
+    final isCurrentView = activeLogView == _LogViewMode.current;
+    final palette = LogPalette.of(context);
+    final s = LogConsoleStrings.of(context);
+    _ensureHighlightCache();
+
+    return Shortcuts(
+      shortcuts: const <ShortcutActivator, Intent>{
+        SingleActivator(LogicalKeyboardKey.keyF, control: true):
+            _FocusSearchIntent(),
+        SingleActivator(LogicalKeyboardKey.escape): _EscapeInspectorIntent(),
+      },
+      child: Actions(
+        actions: <Type, Action<Intent>>{
+          _FocusSearchIntent: CallbackAction<_FocusSearchIntent>(
+            onInvoke: (_) {
+              _searchFocusNode.requestFocus();
+              _searchController.selection = TextSelection(
+                baseOffset: 0,
+                extentOffset: _searchController.text.length,
+              );
+              return null;
+            },
+          ),
+          _EscapeInspectorIntent: CallbackAction<_EscapeInspectorIntent>(
+            onInvoke: (_) {
+              if (_inspectTarget != null) {
+                setState(() => _inspectTarget = null);
+              } else if (_searchFocusNode.hasFocus) {
+                _searchFocusNode.unfocus();
+              }
+              return null;
+            },
+          ),
+        },
+        child: Focus(
+          focusNode: _pageFocusNode,
+          autofocus: true,
+          child: ScaffoldPage(
+            header: _buildPageHeader(
+              palette: palette,
+              s: s,
+              showFullLogView: showFullLogView,
+              activeLogView: activeLogView,
+              isCurrentView: isCurrentView,
+            ),
+            content: Consumer<AppLoggerService>(
+              builder: (context, logger, _) {
+                final currentSnapshot =
+                    isCurrentView ? _resolveCurrentLogSnapshot(logger) : null;
+
+                if (!isCurrentView) {
+                  if (_fullLogLinesFuture == null) {
+                    _ensureFullLogLinesFuture(logger);
+                  } else {
+                    _scheduleFullLogRefresh(logger);
+                  }
+                }
+
+                // 仅在日志版本变化且处于实时跟随时才自动滚动到底部
+                if (_isLiveFollowing && _lastScrolledVersion != logger.version) {
+                  _lastScrolledVersion = logger.version;
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (!mounted) return;
+                    _scrollToBottom(
+                      isCurrentView
+                          ? _scrollController
+                          : _fullLogScrollController,
+                    );
+                  });
+                }
+
+                final pendingNewLogs = _pausedByScroll
+                    ? (logger.logCount - _pausedBaselineLogCount).clamp(0, 9999)
+                    : 0;
+
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    LogControlToolbar(
+                      showFullLogView: showFullLogView,
+                      isCurrentView: isCurrentView,
+                      onSelectCurrentView: () =>
+                          _setActiveLogView(_LogViewMode.current),
+                      onSelectFullView: () =>
+                          _setActiveLogView(_LogViewMode.full),
+                      showStats: _showStats,
+                      stats: currentSnapshot?.stats,
+                      visibleCount: currentSnapshot?.logs.length ?? 0,
+                      totalUnfilteredCount:
+                          currentSnapshot?.totalVisibleBeforeSearch ??
+                              logger.logCount,
+                      filterLevel: _filterLevel,
+                      onLevelChanged: (lvl) =>
+                          setState(() => _filterLevel = lvl),
+                      filterSource: _filterSource,
+                      filterTags: _filterTags,
+                      onOpenSourceFilter: _openSourceFilter,
+                      onClearSourceFilter: () => setState(() {
+                        _filterSource = null;
+                        _filterTags.clear();
+                      }),
+                      startTime: _startTime,
+                      endTime: _endTime,
+                      timeRangeLabel: _buildTimeRangeLabel(),
+                      onOpenTimeRange: _openTimeRangeFilter,
+                      onClearTimeRange: () => setState(() {
+                        _startTime = null;
+                        _endTime = null;
+                      }),
+                      bookmarksOnly: _bookmarksOnly,
+                      bookmarkCount: _bookmarkedIds.length,
+                      onToggleBookmarksOnly: () =>
+                          setState(() => _bookmarksOnly = !_bookmarksOnly),
+                      showRenderLogs: _showRenderLogs,
+                      onToggleRenderLogs: () =>
+                          _setRenderLogVisibility(!_showRenderLogs),
+                      searchController: _searchController,
+                      searchFocusNode: _searchFocusNode,
+                      searchQuery: _searchQuery,
+                      useRegexSearch: _useRegexSearch,
+                      regexError: _searchRegexError,
+                      onSearchChanged: (value) =>
+                          setState(() => _searchQuery = value),
+                      onClearSearch: () {
+                        _searchController.clear();
+                        setState(() => _searchQuery = '');
+                      },
+                      onToggleRegex: () =>
+                          setState(() => _useRegexSearch = !_useRegexSearch),
+                      density: _density,
+                      onToggleDensity: () => setState(() {
+                        _density = _density == LogDisplayDensity.compact
+                            ? LogDisplayDensity.comfortable
+                            : LogDisplayDensity.compact;
+                      }),
+                      wrapLines: _wrapLines,
+                      onToggleWrapLines: () =>
+                          setState(() => _wrapLines = !_wrapLines),
+                      isLiveFollowing: _isLiveFollowing,
+                      onToggleLiveFollow: _toggleLiveFollow,
+                      onResetAllFilters: _resetAllFilters,
+                    ),
+
+                    // 独立监听下载失败统计，不受“隐藏统计数字”影响，也不被普通日志高频刷新牵连
+                    if (isCurrentView && _showFailureStats)
+                      Consumer<DownloadFailureStatsService>(
+                        builder: (context, failureStats, _) => LogFailureBanner(
+                          stats: failureStats,
+                          isExpanded: _isFailureStatsExpanded,
+                          onToggleExpanded: () => setState(
+                            () => _isFailureStatsExpanded =
+                                !_isFailureStatsExpanded,
+                          ),
+                          onSelectReason: _searchByFailureReason,
+                          onCopyError: _copyTextWithFeedback,
+                        ),
+                      ),
+
+                    // 主工作区：日志流容器 + 自适应详情检查器分栏
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+                        child: LayoutBuilder(
+                          builder: (context, constraints) {
+                            final isWide = constraints.maxWidth >= 960;
+                            final consolePane = _buildConsoleSurface(
+                              palette: palette,
+                              s: s,
+                              logger: logger,
+                              isCurrentView: isCurrentView,
+                              snapshot: currentSnapshot,
+                              pendingNewLogs: pendingNewLogs,
+                            );
+
+                            if (_inspectTarget == null) {
+                              return consolePane;
+                            }
+
+                            final detailPanel = LogDetailPanel(
+                              target: _inspectTarget!,
+                              isSideDocked: isWide,
+                              isBookmarked:
+                                  _bookmarkedIds.contains(_inspectTarget!.id),
+                              resolveMatches: _resolveHighlightMatches,
+                              onClose: () =>
+                                  setState(() => _inspectTarget = null),
+                              onCopyText: _copyTextWithFeedback,
+                              onToggleBookmark: _inspectTarget!.item != null
+                                  ? () => _toggleBookmark(_inspectTarget!.id)
+                                  : null,
+                              onFilterSource: isCurrentView
+                                  ? (source) => setState(() {
+                                        _filterTags.clear();
+                                        _filterSource = source;
+                                      })
+                                  : null,
+                              onFilterLevel: isCurrentView
+                                  ? (level) =>
+                                      setState(() => _filterLevel = level)
+                                  : null,
+                            );
+
+                            if (isWide) {
+                              return Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Expanded(child: consolePane),
+                                  const SizedBox(width: 10),
+                                  detailPanel,
+                                ],
+                              );
+                            }
+
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Expanded(child: consolePane),
+                                const SizedBox(height: 10),
+                                detailPanel,
+                              ],
+                            );
+                          },
+                        ),
+                      ),
+                    ),
                   ],
-                ),
-                borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-                border: Border.all(
-                  color: AppTheme.accentPrimary.withValues(alpha: 0.3),
-                ),
-              ),
-              child: Icon(
-                FluentIcons.text_document,
-                size: 18,
-                color: AppTheme.accentLight,
-              ),
-            ),
-            const SizedBox(width: 14),
-            Flexible(
-              child: Text(
-                t.logPageTitle,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          ],
-        ),
-        commandBar: CommandBar(
-          key: ValueKey(activeLogView),
-          mainAxisAlignment: MainAxisAlignment.end,
-          primaryItems: [
-            if (isCurrentView) ...[
-              SafeCommandBarButton(
-                icon: Icon(FluentIcons.filter),
-                label: Text(_filterLevel == null
-                    ? t.logFilterLevelLabel
-                    : _filterLevel!.name.toUpperCase()),
-                onPressed: () => _showFilterMenu(context),
-              ),
-              SafeCommandBarButton(
-                icon: Icon(FluentIcons.source),
-                label: Text(_filterTags.isNotEmpty
-                    ? _filterTags.length == 1
-                        ? _filterTags.first
-                        : t.logFilterTagCount(_filterTags.length)
-                    : _filterSource ?? t.logFilterSourceLabel),
-                onPressed: () => _showSourceFilterMenu(context),
-              ),
-              SafeCommandBarButton(
-                icon: Icon(FluentIcons.clock),
-                label: Text(_startTime != null || _endTime != null
-                    ? t.logFilterTimeSelectedLabel
-                    : t.logFilterTimeLabel),
-                onPressed: () => _showTimeRangeDialog(context),
-              ),
-              SafeCommandBarButton(
-                icon: Icon(FluentIcons.code),
-                label: Text(t.logRegexRulesButton),
-                onPressed: () => _showRegexRulesDialog(context),
-              ),
-            ],
-          ],
-          secondaryItems: [
-            SafeCommandBarButton(
-              icon: Icon(
-                  _autoScroll ? FluentIcons.chevron_down : FluentIcons.pause),
-              label: Text(_autoScroll ? t.logAutoScrollOn : t.logAutoScrollOff),
-              onPressed: () {
-                setState(() => _autoScroll = !_autoScroll);
-                context
-                    .read<ClientConfigService>()
-                    .setLogAutoScroll(_autoScroll);
+                );
               },
             ),
-            if (isCurrentView) ...[
-              SafeCommandBarButton(
-                icon: Icon(_showStats ? FluentIcons.chart : FluentIcons.hide3),
-                label: Text(_showStats ? t.logStatsShow : t.logStatsHide),
-                onPressed: () {
-                  setState(() => _showStats = !_showStats);
-                  context
-                      .read<ClientConfigService>()
-                      .setLogShowStats(_showStats);
-                },
-              ),
-              SafeCommandBarButton(
-                icon: Icon(_showFailureStats
-                    ? FluentIcons.warning
-                    : FluentIcons.hide3),
-                label: Text(_showFailureStats
-                    ? t.logFailureStatsShow
-                    : t.logFailureStatsHide),
-                onPressed: () {
-                  setState(() => _showFailureStats = !_showFailureStats);
-                  context
-                      .read<ClientConfigService>()
-                      .setLogShowFailureStats(_showFailureStats);
-                },
-              ),
-            ],
-            SafeCommandBarButton(
-              icon:
-                  Icon(_showRenderLogs ? FluentIcons.code : FluentIcons.hide3),
-              label: Text(_showRenderLogs ? '显示 Render' : '隐藏 Render'),
-              onPressed: () => _setRenderLogVisibility(!_showRenderLogs),
-            ),
-            const CommandBarSeparator(),
-            SafeCommandBarButton(
-              icon: Icon(FluentIcons.save),
-              label: Text(t.logExportLogsButton),
-              onPressed: () => _exportLogs(context),
-            ),
-            SafeCommandBarButton(
-              icon: Icon(FluentIcons.folder_open),
-              label: Text(t.logExportDiagnosticsButton),
-              onPressed: () => _exportDiagnostics(context),
-            ),
-            SafeCommandBarButton(
-              icon: Icon(FluentIcons.archive),
-              label: Text(t.logArchiveButton),
-              onPressed: () => _showArchiveDialog(context),
-            ),
-            const CommandBarSeparator(),
-            SafeCommandBarButton(
-              icon: Icon(FluentIcons.clear),
-              label: Text(t.logClearButton),
-              onPressed: () => _showClearConfirmDialog(context),
-            ),
-          ],
+          ),
         ),
       ),
-      content: Consumer2<AppLoggerService, DownloadFailureStatsService>(
-        builder: (context, logger, failureStats, child) {
-          final currentSnapshot =
-              isCurrentView ? _resolveCurrentLogSnapshot(logger) : null;
+    );
+  }
 
-          if (activeLogView == _LogViewMode.full) {
-            if (_fullLogLinesFuture == null) {
-              _ensureFullLogLinesFuture(logger);
-            } else {
-              _scheduleFullLogRefresh(logger);
-            }
-          }
+  Widget _buildPageHeader({
+    required LogPalette palette,
+    required LogConsoleStrings s,
+    required bool showFullLogView,
+    required _LogViewMode activeLogView,
+    required bool isCurrentView,
+  }) {
+    return PageHeader(
+      title: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: [
+                  AppTheme.accentPrimary.withValues(alpha: 0.22),
+                  AppTheme.accentPrimary.withValues(alpha: 0.08),
+                ],
+              ),
+              borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+              border: Border.all(
+                color: AppTheme.accentPrimary.withValues(alpha: 0.30),
+              ),
+            ),
+            child: Icon(
+              FluentIcons.text_document,
+              size: 17,
+              color: palette.accentForeground,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Flexible(
+            child: Text(
+              t.logPageTitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      ),
+      commandBar: CommandBar(
+        key: ValueKey(activeLogView),
+        mainAxisAlignment: MainAxisAlignment.end,
+        primaryItems: [
+          SafeCommandBarButton(
+            icon: Icon(FluentIcons.code),
+            label: Text(t.logRegexRulesButton),
+            onPressed: _openRegexRules,
+          ),
+          SafeCommandBarButton(
+            icon: Icon(FluentIcons.save),
+            label: Text(t.logExportLogsButton),
+            onPressed: _exportCurrentViewLogs,
+          ),
+          SafeCommandBarButton(
+            icon: Icon(FluentIcons.clear),
+            label: Text(t.logClearButton),
+            onPressed: _confirmAndClearLogs,
+          ),
+        ],
+        secondaryItems: [
+          SafeCommandBarButton(
+            icon: Icon(
+              _autoScroll ? FluentIcons.chevron_down : FluentIcons.pause,
+            ),
+            label: Text(_autoScroll ? t.logAutoScrollOn : t.logAutoScrollOff),
+            onPressed: _toggleLiveFollow,
+          ),
+          if (isCurrentView) ...[
+            SafeCommandBarButton(
+              icon: Icon(_showStats ? FluentIcons.chart : FluentIcons.hide3),
+              label: Text(_showStats ? t.logStatsShow : t.logStatsHide),
+              onPressed: () {
+                setState(() => _showStats = !_showStats);
+                context.read<ClientConfigService>().setLogShowStats(_showStats);
+              },
+            ),
+            SafeCommandBarButton(
+              icon: Icon(
+                _showFailureStats ? FluentIcons.warning : FluentIcons.hide3,
+              ),
+              label: Text(
+                _showFailureStats
+                    ? t.logFailureStatsShow
+                    : t.logFailureStatsHide,
+              ),
+              onPressed: () {
+                setState(() => _showFailureStats = !_showFailureStats);
+                context
+                    .read<ClientConfigService>()
+                    .setLogShowFailureStats(_showFailureStats);
+              },
+            ),
+          ],
+          SafeCommandBarButton(
+            icon: Icon(_showRenderLogs ? FluentIcons.code : FluentIcons.hide3),
+            label: Text(
+              _showRenderLogs ? s.renderLogsShow : s.renderLogsHide,
+            ),
+            onPressed: () => _setRenderLogVisibility(!_showRenderLogs),
+          ),
+          const CommandBarSeparator(),
+          SafeCommandBarButton(
+            icon: Icon(FluentIcons.folder_open),
+            label: Text(t.logExportDiagnosticsButton),
+            onPressed: () => LogExportHelper.exportDiagnostics(context),
+          ),
+          SafeCommandBarButton(
+            icon: Icon(FluentIcons.archive),
+            label: Text(t.logArchiveButton),
+            onPressed: () => _openArchiveDialog(showFullLogView),
+          ),
+        ],
+      ),
+    );
+  }
 
-          // 自动滚动
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (!mounted) {
-              return;
-            }
-            _scrollToBottom(
-              isCurrentView ? _scrollController : _fullLogScrollController,
-            );
-          });
+  Widget _buildConsoleSurface({
+    required LogPalette palette,
+    required LogConsoleStrings s,
+    required AppLoggerService logger,
+    required bool isCurrentView,
+    required _CurrentLogViewSnapshot? snapshot,
+    required int pendingNewLogs,
+  }) {
+    return Container(
+      clipBehavior: Clip.antiAlias,
+      decoration: BoxDecoration(
+        color: palette.consoleBackground,
+        borderRadius: BorderRadius.circular(AppTheme.radiusLg),
+        border: Border.all(color: palette.consoleSurfaceBorder),
+      ),
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: isCurrentView
+                ? _buildCurrentLogList(
+                    palette: palette,
+                    s: s,
+                    snapshot: snapshot!,
+                    totalInLogger: logger.logCount,
+                  )
+                : _buildFullLogPane(
+                    palette: palette,
+                    s: s,
+                    logger: logger,
+                  ),
+          ),
 
-          return Column(
-            children: [
-              if (showFullLogView)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-                  child: _buildLogViewTabs(
-                    activeLogView: activeLogView,
+          // 向上滚动查看历史日志时浮现的“回到底部”胶囊按钮
+          Positioned(
+            right: 16,
+            bottom: 14,
+            child: IgnorePointer(
+              ignoring: !_pausedByScroll,
+              child: AnimatedSlide(
+                duration: AppTheme.motionFast,
+                curve: AppTheme.motionStandard,
+                offset: _pausedByScroll ? Offset.zero : const Offset(0, 0.35),
+                child: AnimatedOpacity(
+                  duration: AppTheme.motionFast,
+                  opacity: _pausedByScroll ? 1.0 : 0.0,
+                  child: FluentInteractiveSurface(
+                    onPressed: _toggleLiveFollow,
+                    borderRadius: BorderRadius.circular(AppTheme.radiusRound),
+                    colors: FluentInteractionColors(
+                      rest: AppTheme.accentPrimary,
+                      hovered: AppTheme.accentPrimary.withValues(alpha: 0.9),
+                      pressed: AppTheme.accentPrimary.withValues(alpha: 0.78),
+                    ),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 7,
+                    ),
+                    pressedScale: 0.97,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          FluentIcons.chevron_down_20,
+                          size: 13,
+                          color: Colors.white,
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          pendingNewLogs > 0
+                              ? s.jumpToLatestWithCount(pendingNewLogs)
+                              : s.jumpToLatest,
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
-              // 搜索栏
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: TextBox(
-                        controller: _searchController,
-                        placeholder: _useRegexSearch
-                            ? t.logSearchPlaceholderRegex
-                            : t.logSearchPlaceholder,
-                        prefix: Padding(
-                          padding: const EdgeInsets.only(left: 10),
-                          child: Icon(
-                            _useRegexSearch
-                                ? FluentIcons.code
-                                : FluentIcons.searchIcon,
-                            size: 14,
-                            color: _searchQuery.isNotEmpty
-                                ? AppTheme.accentLight
-                                : AppTheme.textTertiary,
-                          ),
-                        ),
-                        suffix: _searchQuery.isNotEmpty
-                            ? IconButton(
-                                icon: Icon(FluentIcons.clear, size: 12),
-                                onPressed: () {
-                                  _searchController.clear();
-                                  setState(() => _searchQuery = '');
-                                },
-                              )
-                            : null,
-                        onChanged: (value) =>
-                            setState(() => _searchQuery = value),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    SizedBox(
-                      width: 40,
-                      height: 32,
-                      child: ToggleButton(
-                        style: ToggleButtonThemeData(
-                          checkedButtonStyle: ButtonStyle(
-                            padding:
-                                const WidgetStatePropertyAll(EdgeInsets.zero),
-                            backgroundColor: WidgetStateProperty.resolveWith(
-                              (states) => states.contains(WidgetState.pressed)
-                                  ? AppTheme.bgLayer2
-                                  : AppTheme.surfaceCard,
-                            ),
-                            foregroundColor: WidgetStatePropertyAll(
-                              AppTheme.textPrimary,
-                            ),
-                            shape: WidgetStatePropertyAll(
-                              RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(
-                                  AppTheme.radiusMd,
-                                ),
-                                side: BorderSide(
-                                  color: AppTheme.borderSubtle
-                                      .withValues(alpha: 0.75),
-                                ),
-                              ),
-                            ),
-                          ),
-                          uncheckedButtonStyle: ButtonStyle(
-                            padding:
-                                const WidgetStatePropertyAll(EdgeInsets.zero),
-                            backgroundColor: WidgetStateProperty.resolveWith(
-                              (states) {
-                                if (states.contains(WidgetState.pressed)) {
-                                  return AppTheme.bgLayer2;
-                                }
-                                if (states.contains(WidgetState.hovered)) {
-                                  return AppTheme.surfaceCard
-                                      .withValues(alpha: 0.88);
-                                }
-                                return AppTheme.surfaceCard
-                                    .withValues(alpha: 0.6);
-                              },
-                            ),
-                            foregroundColor: WidgetStatePropertyAll(
-                              AppTheme.textTertiary,
-                            ),
-                            shape: WidgetStatePropertyAll(
-                              RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(
-                                  AppTheme.radiusMd,
-                                ),
-                                side: BorderSide(
-                                  color: AppTheme.borderSubtle
-                                      .withValues(alpha: 0.45),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                        checked: _useRegexSearch,
-                        onChanged: (v) => setState(() => _useRegexSearch = v),
-                        child: Center(
-                          child: Icon(
-                            FluentIcons.code,
-                            size: 16,
-                            color: _useRegexSearch
-                                ? AppTheme.textPrimary
-                                : AppTheme.textTertiary,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
               ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
 
-              // 统一信息栏（统计 + 筛选标签）
-              if (isCurrentView && _showStats && currentSnapshot != null)
-                _buildInfoBar(currentSnapshot.stats),
+  Widget _buildCurrentLogList({
+    required LogPalette palette,
+    required LogConsoleStrings s,
+    required _CurrentLogViewSnapshot snapshot,
+    required int totalInLogger,
+  }) {
+    if (snapshot.logs.isEmpty) {
+      final hasFilters = totalInLogger > 0;
+      return _buildEmptyState(
+        palette: palette,
+        icon: hasFilters ? FluentIcons.filter : FluentIcons.document,
+        title: hasFilters ? s.noMatchingLogsTitle : t.logEmptyTitle,
+        subtitle: hasFilters ? s.noMatchingLogsSubtitle : t.logEmptySubtitle,
+        actionLabel: hasFilters ? s.resetAllFilters : null,
+        onAction: hasFilters ? _resetAllFilters : null,
+      );
+    }
 
-              // 下载失败统计
-              if (isCurrentView && _showStats && _showFailureStats)
-                _buildFailureStatsBar(failureStats),
-
-              // 日志列表
-              Expanded(
-                child: isCurrentView
-                    ? _buildCurrentLogPane(
-                        currentSnapshot!.groupedLogs,
-                        currentSnapshot.logs,
-                      )
-                    : _buildFullLogPane(),
-              ),
-            ],
+    final items = snapshot.groupedLogs;
+    return ScrollEdgeFade(
+      topExtent: 16,
+      bottomExtent: 16,
+      child: SmoothListView.builder(
+        config: SmoothScrollConfig.fast,
+        controller: _scrollController,
+        cacheExtent: 640,
+        padding: EdgeInsets.zero,
+        itemCount: items.length,
+        itemBuilder: (context, index) {
+          final item = items[index];
+          final id = item.id;
+          return LogRowTile(
+            key: ValueKey(id),
+            item: item,
+            isSelected: _inspectTarget?.id == id,
+            isBookmarked: _bookmarkedIds.contains(id),
+            density: _density,
+            wrapLines: _wrapLines,
+            resolveMatches: _resolveHighlightMatches,
+            stripPrefix: _stripLogPrefix,
+            onInspect: () {
+              if (!_searchFocusNode.hasFocus) {
+                _pageFocusNode.requestFocus();
+              }
+              setState(() {
+                if (_inspectTarget?.id == id) {
+                  _inspectTarget = null;
+                } else {
+                  _inspectTarget = LogInspectTarget.current(
+                    id: id,
+                    item: item,
+                    cleanedMessage: item.logs
+                        .map((e) => _stripLogPrefix(e.message))
+                        .join('\n'),
+                  );
+                }
+              });
+            },
+            onCopyItem: () => _copyDisplayItem(item),
+            onCopyEntry: (entry) =>
+                _copyTextWithFeedback(entry.format(fullTimestamp: true)),
+            onToggleBookmark: () => _toggleBookmark(id),
+            onToggleExpand: () => _toggleGroupExpanded(id),
+            onFilterLevel: (level) => setState(() => _filterLevel = level),
+            onFilterSource: (source) => setState(() {
+              _filterTags.clear();
+              _filterSource = source;
+            }),
           );
         },
       ),
     );
   }
 
-  Widget _buildLogViewTabs({
-    required _LogViewMode activeLogView,
+  Widget _buildFullLogPane({
+    required LogPalette palette,
+    required LogConsoleStrings s,
+    required AppLoggerService logger,
   }) {
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: Container(
-        padding: const EdgeInsets.all(3),
-        decoration: BoxDecoration(
-          color: AppTheme.cardBackground(darkAlpha: 0.65, lightAlpha: 0.65),
-          borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-          border: Border.all(
-            color: AppTheme.borderSubtle.withValues(alpha: 0.45),
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _LogViewTabButton(
-              icon: FluentIcons.document,
-              label: t.logCurrentTabLabel,
-              isSelected: activeLogView == _LogViewMode.current,
-              onTap: () => _setActiveLogView(_LogViewMode.current),
-            ),
-            const SizedBox(width: 4),
-            _LogViewTabButton(
-              icon: FluentIcons.text_document,
-              label: t.logFullTabLabel,
-              isSelected: activeLogView == _LogViewMode.full,
-              onTap: () => _setActiveLogView(_LogViewMode.full),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildCurrentLogPane(
-    List<LogDisplayItem> groupedLogs,
-    List<LogEntry> logs,
-  ) {
-    if (logs.isEmpty) {
-      return _buildEmptyState(
-        title: t.logEmptyTitle,
-        subtitle: t.logEmptySubtitle,
-        icon: FluentIcons.document,
-      );
-    }
-
-    return SmoothListView.builder(
-      config: SmoothScrollConfig.fast,
-      controller: _scrollController,
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-      itemCount: groupedLogs.length,
-      itemBuilder: (context, index) =>
-          _buildLogEntry(context, groupedLogs[index]),
-    );
-  }
-
-  Widget _buildFullLogPane() {
     return FutureBuilder<List<String>>(
       future: _fullLogLinesFuture,
       builder: (context, snapshot) {
@@ -1690,2513 +1717,198 @@ class _LogPageState extends State<LogPage> {
 
         if (snapshot.hasError) {
           return _buildEmptyState(
+            palette: palette,
+            icon: FluentIcons.text_document,
             title: t.logEmptyTitle,
             subtitle: snapshot.error.toString(),
-            icon: FluentIcons.text_document,
           );
         }
 
         final allLines = snapshot.data ?? const <String>[];
         final visibleLines = _applyFullLogSearch(allLines);
-        if (visibleLines.isEmpty) {
-          return _buildEmptyState(
-            title: t.logEmptyTitle,
-            subtitle: t.logEmptySubtitle,
-            icon: FluentIcons.text_document,
-          );
-        }
 
-        return SmoothListView.builder(
-          config: SmoothScrollConfig.fast,
-          controller: _fullLogScrollController,
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-          itemCount: visibleLines.length,
-          itemBuilder: (context, index) {
-            return _buildFullLogLine(visibleLines[index], index + 1);
-          },
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // FULL LOG 顶部轻量状态与文件操作条
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              decoration: BoxDecoration(
+                color: palette.toolbarBackground,
+                border: Border(
+                  bottom: BorderSide(color: palette.rowDivider),
+                ),
+              ),
+              child: Row(
+                children: [
+                  Icon(
+                    FluentIcons.text_document,
+                    size: 13,
+                    color: palette.accentForeground,
+                  ),
+                  const SizedBox(width: 7),
+                  Text(
+                    s.fullLogLineCount(visibleLines.length, allLines.length),
+                    style: LogPalette.monoStyle(
+                      fontSize: 11,
+                      color: AppTheme.textSecondary,
+                    ),
+                  ),
+                  const Spacer(),
+                  FluentSubtleButton(
+                    icon: FluentIcons.copy,
+                    label: s.copyLogPath,
+                    iconSize: 12,
+                    onPressed: () async {
+                      final file = await logger.getFullLogFile();
+                      if (!mounted) return;
+                      _copyTextWithFeedback(file.path);
+                    },
+                  ),
+                  const SizedBox(width: 4),
+                  FluentSubtleButton(
+                    icon: FluentIcons.folder_open,
+                    label: s.openLogFolder,
+                    iconSize: 12,
+                    onPressed: () => LogExportHelper.openLogDirectory(logger),
+                  ),
+                  const SizedBox(width: 4),
+                  FluentIconButton(
+                    icon: FluentIcons.refresh,
+                    onPressed: () => _refreshFullLogNow(logger),
+                    size: 28,
+                    iconSize: 13,
+                    tooltip: s.refreshFullLog,
+                  ),
+                ],
+              ),
+            ),
+
+            Expanded(
+              child: visibleLines.isEmpty
+                  ? _buildEmptyState(
+                      palette: palette,
+                      icon: FluentIcons.text_document,
+                      title: _searchQuery.isNotEmpty
+                          ? s.noMatchingLogsTitle
+                          : t.logEmptyTitle,
+                      subtitle: _searchQuery.isNotEmpty
+                          ? s.noMatchingLogsSubtitle
+                          : t.logEmptySubtitle,
+                      actionLabel:
+                          _searchQuery.isNotEmpty ? s.resetAllFilters : null,
+                      onAction:
+                          _searchQuery.isNotEmpty ? _resetAllFilters : null,
+                    )
+                  : ScrollEdgeFade(
+                      topExtent: 16,
+                      bottomExtent: 16,
+                      child: SmoothListView.builder(
+                        config: SmoothScrollConfig.fast,
+                        controller: _fullLogScrollController,
+                        cacheExtent: 640,
+                        padding: EdgeInsets.zero,
+                        itemCount: visibleLines.length,
+                        itemBuilder: (context, index) {
+                          final line = visibleLines[index];
+                          final lineNumber = index + 1;
+                          final parsed = _tryParseFullLogLine(line);
+                          final lineId = 'full_${lineNumber}_${line.hashCode}';
+
+                          return FullLogRowTile(
+                            key: ValueKey(lineId),
+                            lineNumber: lineNumber,
+                            rawLine: line,
+                            parsedEntry: parsed?.log,
+                            preciseTimeText: parsed?.preciseTimeText,
+                            isSelected: _inspectTarget?.id == lineId,
+                            density: _density,
+                            wrapLines: _wrapLines,
+                            resolveMatches: _resolveHighlightMatches,
+                            onCopy: () => _copyTextWithFeedback(line),
+                            onInspect: () {
+                              if (!_searchFocusNode.hasFocus) {
+                                _pageFocusNode.requestFocus();
+                              }
+                              setState(() {
+                                if (_inspectTarget?.id == lineId) {
+                                  _inspectTarget = null;
+                                } else {
+                                  _inspectTarget = LogInspectTarget.fullLine(
+                                    id: lineId,
+                                    lineNumber: lineNumber,
+                                    rawLine: line,
+                                    parsedFullEntry: parsed?.log,
+                                    preciseTimeText: parsed?.preciseTimeText,
+                                  );
+                                }
+                              });
+                            },
+                          );
+                        },
+                      ),
+                    ),
+            ),
+          ],
         );
       },
     );
-  }
-
-  Widget _buildFullLogLine(String line, int index) {
-    final parsedLine = _tryParseFullLogLine(line);
-    if (parsedLine != null) {
-      return _buildStructuredFullLogLine(parsedLine, index);
-    }
-
-    return Container(
-      margin: const EdgeInsets.only(bottom: 4),
-      decoration: BoxDecoration(
-        color: AppTheme.cardBackground(darkAlpha: 0.5, lightAlpha: 0.5),
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-        border: Border.all(
-          color: AppTheme.borderSubtle.withValues(alpha: 0.3),
-          width: 0.5,
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(10),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              width: 3,
-              height: 36,
-              decoration: BoxDecoration(
-                color: _getFullLogLineAccent(line),
-                borderRadius: BorderRadius.circular(1.5),
-              ),
-            ),
-            const SizedBox(width: 10),
-            SizedBox(
-              width: 40,
-              child: Padding(
-                padding: const EdgeInsets.only(top: 1),
-                child: Text(
-                  '$index',
-                  textAlign: TextAlign.right,
-                  style: TextStyle(
-                    fontFamily: 'Courier New',
-                    fontSize: 11,
-                    color: AppTheme.textTertiary,
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.only(top: 1),
-                child: Text(
-                  line,
-                  style: TextStyle(
-                    fontFamily: 'Courier New',
-                    fontSize: 12,
-                    height: 1.35,
-                    color: AppTheme.textSecondary,
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildStructuredFullLogLine(_ParsedFullLogLine parsedLine, int index) {
-    final levelColor = _getLevelColor(parsedLine.log.level);
-
-    return Container(
-      margin: const EdgeInsets.only(bottom: 4),
-      decoration: BoxDecoration(
-        color: AppTheme.cardBackground(darkAlpha: 0.5, lightAlpha: 0.5),
-        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-        border: Border.all(
-          color: AppTheme.borderSubtle.withValues(alpha: 0.3),
-          width: 0.5,
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(10),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              width: 3,
-              height: 36,
-              decoration: BoxDecoration(
-                color: levelColor,
-                borderRadius: BorderRadius.circular(1.5),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _buildSingleLogRow(
-                context,
-                parsedLine.log,
-                timeText: parsedLine.preciseTimeText,
-                leading: SizedBox(
-                  width: 40,
-                  child: Text(
-                    '$index',
-                    textAlign: TextAlign.right,
-                    style: TextStyle(
-                      color: AppTheme.textTertiary,
-                      fontSize: 11,
-                      fontFamily: 'Courier New',
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  _ParsedFullLogLine? _tryParseFullLogLine(String line) {
-    final match = _fullLogLineRegex.firstMatch(line);
-    if (match == null) {
-      return null;
-    }
-
-    final timestamp = DateTime.tryParse(match.group(1)!);
-    if (timestamp == null) {
-      return null;
-    }
-
-    final log = LogEntry(
-      timestamp: timestamp,
-      level: _parseFullLogLevel(match.group(2)!),
-      source: match.group(3) ?? 'Unknown',
-      message: match.group(4) ?? '',
-    );
-
-    return _ParsedFullLogLine(
-      log: log,
-      preciseTimeText: _formatPreciseTime(timestamp),
-    );
-  }
-
-  LogLevel _parseFullLogLevel(String text) {
-    switch (text.toUpperCase()) {
-      case 'DEBUG':
-        return LogLevel.debug;
-      case 'INFO':
-        return LogLevel.info;
-      case 'WARNING':
-      case 'WARN':
-        return LogLevel.warning;
-      case 'ERROR':
-        return LogLevel.error;
-      default:
-        return LogLevel.info;
-    }
-  }
-
-  String _formatPreciseTime(DateTime timestamp) {
-    return '${timestamp.hour.toString().padLeft(2, '0')}:'
-        '${timestamp.minute.toString().padLeft(2, '0')}:'
-        '${timestamp.second.toString().padLeft(2, '0')}.'
-        '${timestamp.millisecond.toString().padLeft(3, '0')}';
   }
 
   Widget _buildEmptyState({
+    required LogPalette palette,
+    required IconData icon,
     required String title,
     required String subtitle,
-    required IconData icon,
+    String? actionLabel,
+    VoidCallback? onAction,
   }) {
     return Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 64,
-            height: 64,
-            decoration: BoxDecoration(
-              color: AppTheme.bgLayer2.withValues(alpha: 0.5),
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: Icon(
-              icon,
-              size: 28,
-              color: AppTheme.textTertiary.withValues(alpha: 0.5),
-            ),
-          ),
-          const SizedBox(height: 16),
-          Text(
-            title,
-            style: TextStyle(
-              color: AppTheme.textSecondary,
-              fontSize: 14,
-            ),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            subtitle,
-            style: TextStyle(
-              color: AppTheme.textTertiary,
-              fontSize: 12,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Color _getFullLogLineAccent(String line) {
-    if (line.contains('[ERROR]')) {
-      return AppTheme.statusError;
-    }
-    if (line.contains('[WARN]')) {
-      return AppTheme.statusWarning;
-    }
-    if (line.contains('[DEBUG]')) {
-      return const Color(0xFFB794F6);
-    }
-    if (line.contains('[INFO]')) {
-      return AppTheme.statusInfo;
-    }
-    return AppTheme.borderSubtle;
-  }
-
-  /// 构建统一的信息栏（统计 + 筛选标签整合）
-  Widget _buildInfoBar(LogStats stats) {
-    final hasActiveFilters = _filterLevel != null ||
-        _filterSource != null ||
-        _filterTags.isNotEmpty ||
-        _startTime != null ||
-        _endTime != null;
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-      child: Container(
-        decoration: BoxDecoration(
-          color: AppTheme.cardBackground(darkAlpha: 0.6, lightAlpha: 0.6),
-          borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-          border: Border.all(
-            color: hasActiveFilters
-                ? AppTheme.accentPrimary.withValues(alpha: 0.3)
-                : AppTheme.borderSubtle.withValues(alpha: 0.5),
-          ),
-        ),
+      child: Padding(
+        padding: const EdgeInsets.all(24),
         child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            // 统计行
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              child: Row(
-                children: [
-                  // 统计项
-                  _buildStatChip(
-                      t.logStatTotal, stats.total, AppTheme.textSecondary,
-                      isTotal: true),
-                  const SizedBox(width: 6),
-                  _buildStatChip('D', stats.debug, const Color(0xFFB794F6),
-                      level: LogLevel.debug),
-                  const SizedBox(width: 6),
-                  _buildStatChip('I', stats.info, Colors.blue,
-                      level: LogLevel.info),
-                  const SizedBox(width: 6),
-                  _buildStatChip('W', stats.warning, Colors.orange,
-                      level: LogLevel.warning),
-                  const SizedBox(width: 6),
-                  _buildStatChip('E', stats.error, Colors.red,
-                      level: LogLevel.error),
-                  const Spacer(),
-                  // 归档信息
-                  Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: AppTheme.bgLayer2.withValues(alpha: 0.5),
-                      borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-                    ),
-                    child: Text(
-                      t.logGroupedCount(stats.groupedCount),
-                      style:
-                          TextStyle(color: AppTheme.textTertiary, fontSize: 11),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            // 筛选标签行（仅在有筛选时显示）
-            if (hasActiveFilters) ...[
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
-                child: Row(
-                  children: [
-                    Icon(FluentIcons.filter,
-                        size: 12, color: AppTheme.accentLight),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 4,
-                        children: [
-                          if (_filterLevel != null)
-                            _buildFilterTag(
-                              _filterLevel!.name.toUpperCase(),
-                              _getLevelColor(_filterLevel!),
-                              () => setState(() => _filterLevel = null),
-                            ),
-                          if (_filterSource != null)
-                            _buildFilterTag(
-                              _filterSource!,
-                              AppTheme.accentLight,
-                              () => setState(() => _filterSource = null),
-                            ),
-                          ...(_filterTags.toList()..sort()).map(
-                            (tag) => _buildFilterTag(
-                              tag,
-                              AppTheme.accentLight,
-                              () => setState(() => _filterTags.remove(tag)),
-                            ),
-                          ),
-                          if (_startTime != null || _endTime != null)
-                            _buildFilterTag(
-                              _formatTimeRange(),
-                              AppTheme.statusInfo,
-                              () => setState(() {
-                                _startTime = null;
-                                _endTime = null;
-                              }),
-                            ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    GestureDetector(
-                      onTap: () => setState(() {
-                        _filterLevel = null;
-                        _filterSource = null;
-                        _filterTags = {};
-                        _startTime = null;
-                        _endTime = null;
-                      }),
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 4),
-                        decoration: BoxDecoration(
-                          color: AppTheme.bgLayer2.withValues(alpha: 0.8),
-                          borderRadius:
-                              BorderRadius.circular(AppTheme.radiusSm),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(FluentIcons.clear,
-                                size: 10, color: AppTheme.textTertiary),
-                            const SizedBox(width: 4),
-                            Text(t.logClearFiltersButton,
-                                style: TextStyle(
-                                    fontSize: 11,
-                                    color: AppTheme.textTertiary)),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildFailureStatsBar(DownloadFailureStatsService stats) {
-    final recent = stats.recentFailures;
-    final counts = stats.reasonCounts.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-      child: Container(
-        decoration: BoxDecoration(
-          color: AppTheme.cardBackground(darkAlpha: 0.6, lightAlpha: 0.6),
-          borderRadius: BorderRadius.circular(AppTheme.radiusLg),
-          border: Border.all(
-            color: AppTheme.borderSubtle.withValues(alpha: 0.5),
-          ),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            GestureDetector(
-              onTap: () => setState(() {
-                _isFailureStatsExpanded = !_isFailureStatsExpanded;
-              }),
-              behavior: HitTestBehavior.opaque,
-              child: Padding(
-                padding: EdgeInsets.fromLTRB(
-                    14, 12, 14, _isFailureStatsExpanded ? 8 : 12),
-                child: Row(
-                  children: [
-                    Icon(FluentIcons.warning,
-                        size: 14, color: AppTheme.statusWarning),
-                    const SizedBox(width: 8),
-                    Text(
-                      t.logFailureStatsTitle,
-                      style: TextStyle(
-                        color: AppTheme.textPrimary,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const Spacer(),
-                    Text(
-                      t.logFailureStatsTotal(stats.totalFailures),
-                      style: TextStyle(
-                        color: AppTheme.textTertiary,
-                        fontSize: 11,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Icon(
-                      _isFailureStatsExpanded
-                          ? FluentIcons.chevron_up
-                          : FluentIcons.chevron_down,
-                      size: 10,
-                      color: AppTheme.textTertiary,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            if (_isFailureStatsExpanded && counts.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
-                child: Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: counts.take(8).map((entry) {
-                    final label = _localizedReason(entry.key);
-                    final color = _getReasonColor(entry.key);
-                    return Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 8, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: color.withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-                        border: Border.all(
-                            color: color.withValues(alpha: 0.3), width: 0.5),
-                      ),
-                      child: Text(
-                        '$label · ${entry.value}',
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: color,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    );
-                  }).toList(),
-                ),
-              ),
-            if (_isFailureStatsExpanded)
-              if (recent.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-                  child: Text(
-                    t.logFailureStatsEmpty,
-                    style: TextStyle(
-                      color: AppTheme.textTertiary,
-                      fontSize: 11,
-                    ),
-                  ),
-                )
-              else
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(14, 0, 14, 12),
-                  child: Column(
-                    children: recent.map(_buildFailureRow).toList(),
-                  ),
-                ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildFailureRow(DownloadFailureRecord record) {
-    final reasonColor = _getReasonColor(record.reason);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Text(
-                _formatFailureTime(record.timestamp),
-                style: TextStyle(
-                  color: AppTheme.textTertiary,
-                  fontSize: 10,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  record.filename,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: AppTheme.textSecondary,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(
-                  color: reasonColor.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-                  border: Border.all(
-                      color: reasonColor.withValues(alpha: 0.3), width: 0.5),
-                ),
-                child: Text(
-                  _localizedReason(record.reason),
-                  style: TextStyle(
-                    color: reasonColor,
-                    fontSize: 10,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          if (record.rawError != null && record.rawError!.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                record.rawError!,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: AppTheme.textTertiary,
-                  fontSize: 10,
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  String _localizedReason(String reasonKey) {
-    return FailureReasonLocalizer.localized(t, reasonKey);
-  }
-
-  Color _getReasonColor(String reasonKey) {
-    final type = reasonKey.split(':').first;
-    switch (type) {
-      case 'auth':
-      case 'not_found':
-      case 'server':
-      case 'http':
-      case 'checksum':
-      case 'disk':
-        return AppTheme.statusError;
-      case 'timeout':
-      case 'connection':
-      case 'dns':
-      case 'range':
-      case 'ssl':
-        return AppTheme.statusWarning;
-      default:
-        return AppTheme.textSecondary;
-    }
-  }
-
-  String _formatFailureTime(DateTime time) {
-    return '${time.hour.toString().padLeft(2, '0')}:'
-        '${time.minute.toString().padLeft(2, '0')}:'
-        '${time.second.toString().padLeft(2, '0')}';
-  }
-
-  String _formatTimeRange() {
-    if (_startTime != null && _endTime != null) {
-      return '${_startTime!.hour}:${_startTime!.minute.toString().padLeft(2, '0')} - ${_endTime!.hour}:${_endTime!.minute.toString().padLeft(2, '0')}';
-    } else if (_startTime != null) {
-      final diff = DateTime.now().difference(_startTime!);
-      if (diff.inMinutes < 60)
-        return t.logTimeRangeRecentMinutes(diff.inMinutes);
-      return t.logTimeRangeRecentHours(diff.inHours);
-    }
-    return t.logTimeRangeLabel;
-  }
-
-  Widget _buildStatChip(String label, int count, Color color,
-      {LogLevel? level, bool isTotal = false}) {
-    final isSelected = level != null && _filterLevel == level;
-
-    return GestureDetector(
-      onTap: () {
-        if (isTotal) {
-          setState(() => _filterLevel = null);
-        } else if (level != null) {
-          setState(() => _filterLevel = _filterLevel == level ? null : level);
-        }
-      },
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 150),
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-        decoration: BoxDecoration(
-          color: isSelected
-              ? color.withValues(alpha: 0.25)
-              : (count > 0 ? color.withValues(alpha: 0.1) : Colors.transparent),
-          borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-          border: isSelected
-              ? Border.all(color: color.withValues(alpha: 0.5), width: 1)
-              : null,
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (!isTotal) ...[
-              Container(
-                width: 6,
-                height: 6,
-                decoration: BoxDecoration(
-                  color: count > 0 ? color : color.withValues(alpha: 0.3),
-                  shape: BoxShape.circle,
-                ),
-              ),
-              const SizedBox(width: 4),
-            ],
-            Text(
-              isTotal ? '$count' : '$count',
-              style: TextStyle(
-                color: count > 0 ? color : AppTheme.textTertiary,
-                fontSize: 11,
-                fontWeight: FontWeight.w600,
-                fontFamily: 'Courier New',
-              ),
-            ),
-            if (isTotal) ...[
-              const SizedBox(width: 2),
-              Text(
-                t.logStatCountUnit,
-                style: TextStyle(
-                  color: AppTheme.textTertiary,
-                  fontSize: 10,
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildFilterTag(String label, Color color, VoidCallback onRemove) {
-    return Container(
-      constraints: const BoxConstraints(maxWidth: 260),
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.15),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: color.withValues(alpha: 0.3), width: 0.5),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Flexible(
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 11,
-                color: color,
-                fontWeight: FontWeight.w500,
-              ),
-            ),
-          ),
-          const SizedBox(width: 4),
-          GestureDetector(
-            onTap: onRemove,
-            child: Icon(FluentIcons.chrome_close,
-                size: 10, color: color.withValues(alpha: 0.8)),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildLogEntry(BuildContext context, LogDisplayItem item) {
-    final controller = FlyoutController();
-    final isBookmarked = _bookmarkedIds.contains(item.id);
-    final levelColor = _getLevelColor(item.primaryLog.level);
-
-    return FlyoutTarget(
-      controller: controller,
-      child: GestureDetector(
-        onSecondaryTapUp: (details) {
-          controller.showFlyout(
-            position: details.globalPosition,
-            builder: (ctx) => _buildContextMenu(ctx, item),
-          );
-        },
-        child: Container(
-          margin: const EdgeInsets.only(bottom: 4),
-          decoration: BoxDecoration(
-            color: AppTheme.cardBackground(darkAlpha: 0.5, lightAlpha: 0.5),
-            borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-            border: Border.all(
-              color: isBookmarked
-                  ? AppTheme.statusWarning.withValues(alpha: 0.4)
-                  : AppTheme.borderSubtle.withValues(alpha: 0.3),
-              width: isBookmarked ? 1 : 0.5,
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // 主日志条目
-              Padding(
-                padding: const EdgeInsets.all(10),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // 级别指示条
-                    Container(
-                      width: 3,
-                      height: 36,
-                      decoration: BoxDecoration(
-                        color: levelColor,
-                        borderRadius: BorderRadius.circular(1.5),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-
-                    // 日志内容
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          for (var i = 0; i < item.logs.length; i++) ...[
-                            if (i > 0) const SizedBox(height: 6),
-                            _buildSingleLogRow(context, item.logs[i]),
-                          ],
-                        ],
-                      ),
-                    ),
-
-                    // 右侧操作区
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        // 书签按钮
-                        SizedBox(
-                          width: 28,
-                          height: 28,
-                          child: IconButton(
-                            icon: Icon(
-                              isBookmarked
-                                  ? FluentIcons.single_bookmark_solid
-                                  : FluentIcons.single_bookmark,
-                              size: 12,
-                              color: isBookmarked
-                                  ? AppTheme.statusWarning
-                                  : AppTheme.textTertiary
-                                      .withValues(alpha: 0.6),
-                            ),
-                            onPressed: () {
-                              setState(() {
-                                if (isBookmarked) {
-                                  _bookmarkedIds.remove(item.id);
-                                } else {
-                                  _bookmarkedIds.add(item.id);
-                                }
-                              });
-                            },
-                          ),
-                        ),
-
-                        // 重复计数
-                        if (item.count > 1)
-                          GestureDetector(
-                            onTap: () {
-                              setState(() {
-                                if (item.isExpanded) {
-                                  _expandedGroupIds.remove(item.id);
-                                } else {
-                                  _expandedGroupIds.add(item.id);
-                                }
-                              });
-                            },
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 6, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: AppTheme.accentPrimary
-                                    .withValues(alpha: 0.15),
-                                borderRadius: BorderRadius.circular(10),
-                                border: Border.all(
-                                  color: AppTheme.accentPrimary
-                                      .withValues(alpha: 0.25),
-                                  width: 0.5,
-                                ),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(
-                                    item.isExpanded
-                                        ? FluentIcons.chevron_up
-                                        : FluentIcons.chevron_down,
-                                    size: 8,
-                                    color: AppTheme.accentLight,
-                                  ),
-                                  const SizedBox(width: 3),
-                                  Text(
-                                    '×${item.count}',
-                                    style: TextStyle(
-                                      color: AppTheme.accentLight,
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.w600,
-                                      fontFamily: 'Courier New',
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-
-              // 展开的重复日志
-              if (item.isExpanded &&
-                  item.count > 1 &&
-                  item.repeatedLogs != null) ...[
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.fromLTRB(23, 0, 10, 10),
-                  decoration: BoxDecoration(
-                    color: AppTheme.bgLayer1.withValues(alpha: 0.3),
-                    borderRadius: const BorderRadius.only(
-                      bottomLeft: Radius.circular(AppTheme.radiusMd),
-                      bottomRight: Radius.circular(AppTheme.radiusMd),
-                    ),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 6),
-                        child: Row(
-                          children: [
-                            Container(
-                              width: 4,
-                              height: 4,
-                              decoration: BoxDecoration(
-                                color: AppTheme.textTertiary,
-                                shape: BoxShape.circle,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              t.logRepeatedCount(item.count - 1),
-                              style: TextStyle(
-                                color: AppTheme.textTertiary,
-                                fontSize: 10,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      for (int k = 1;
-                          k < item.repeatedLogs!.length && k <= 50;
-                          k++)
-                        for (var log in item.repeatedLogs![k])
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 3),
-                            child: _buildSingleLogRow(context, log,
-                                isExpandedItem: true),
-                          ),
-                      if (item.repeatedLogs!.length > 51)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 4),
-                          child: Text(
-                            t.logRepeatedMore(item.repeatedLogs!.length - 51),
-                            style: TextStyle(
-                                color: AppTheme.textTertiary, fontSize: 10),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  MenuFlyout _buildContextMenu(BuildContext ctx, LogDisplayItem item) {
-    return MenuFlyout(
-      items: [
-        MenuFlyoutItem(
-          leading: Icon(FluentIcons.copy),
-          text: Text(t.logContextCopy),
-          onPressed: () {
-            final buffer = StringBuffer();
-            for (var log in item.logs) {
-              buffer.writeln(
-                  '[${log.formattedTime}] [${log.levelString}] [${log.source}] ${log.message}');
-            }
-            if (item.count > 1)
-              buffer.writeln(t.logContextRepeated(item.count));
-            Clipboard.setData(ClipboardData(text: buffer.toString().trim()));
-            Navigator.pop(ctx);
-          },
-        ),
-        MenuFlyoutItem(
-          leading: Icon(_bookmarkedIds.contains(item.id)
-              ? FluentIcons.single_bookmark_solid
-              : FluentIcons.single_bookmark),
-          text: Text(_bookmarkedIds.contains(item.id)
-              ? t.logContextRemoveBookmark
-              : t.logContextAddBookmark),
-          onPressed: () {
-            setState(() {
-              if (_bookmarkedIds.contains(item.id)) {
-                _bookmarkedIds.remove(item.id);
-              } else {
-                _bookmarkedIds.add(item.id);
-              }
-            });
-            Navigator.pop(ctx);
-          },
-        ),
-        const MenuFlyoutSeparator(),
-        MenuFlyoutItem(
-          leading: Icon(FluentIcons.filter),
-          text: Text(t.logContextFilterLevel(item.primaryLog.levelString)),
-          onPressed: () {
-            setState(() => _filterLevel = item.primaryLog.level);
-            Navigator.pop(ctx);
-          },
-        ),
-        MenuFlyoutItem(
-          leading: Icon(FluentIcons.source),
-          text: Text(t.logContextFilterSource(item.primaryLog.source)),
-          onPressed: () {
-            setState(() => _filterSource = item.primaryLog.source);
-            Navigator.pop(ctx);
-          },
-        ),
-      ],
-    );
-  }
-
-  Color _getLevelColor(LogLevel level) {
-    switch (level) {
-      case LogLevel.debug:
-        return const Color(0xFFB794F6); // 淡紫色
-      case LogLevel.info:
-        return Colors.blue;
-      case LogLevel.warning:
-        return Colors.orange;
-      case LogLevel.error:
-        return Colors.red;
-    }
-  }
-
-  Widget _buildSingleLogRow(
-    BuildContext context,
-    LogEntry log, {
-    bool isExpandedItem = false,
-    String? timeText,
-    Widget? leading,
-  }) {
-    final levelColor = _getLevelColor(log.level);
-    final displayMessage = _stripLogPrefix(log.message);
-    final alpha = isExpandedItem ? 0.6 : 1.0;
-
-    final content = Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (leading != null) ...[
-          leading,
-          const SizedBox(width: 10),
-        ],
-        // 时间
-        Text(
-          timeText ?? log.formattedTime,
-          style: TextStyle(
-            color: AppTheme.textTertiary.withValues(alpha: alpha),
-            fontSize: 11,
-            fontFamily: 'Courier New',
-          ),
-        ),
-        const SizedBox(width: 10),
-
-        // 级别标签
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-          decoration: BoxDecoration(
-            color: levelColor.withValues(alpha: 0.15 * alpha),
-            borderRadius: BorderRadius.circular(3),
-          ),
-          child: Text(
-            log.levelString,
-            style: TextStyle(
-              color: levelColor.withValues(alpha: alpha),
-              fontSize: 10,
-              fontWeight: FontWeight.w600,
-              fontFamily: 'Courier New',
-            ),
-          ),
-        ),
-        const SizedBox(width: 10),
-
-        // 来源
-        Container(
-          constraints: const BoxConstraints(maxWidth: 80),
-          child: Text(
-            log.source,
-            style: TextStyle(
-              color: AppTheme.textSecondary.withValues(alpha: alpha),
-              fontSize: 11,
-            ),
-            overflow: TextOverflow.ellipsis,
-          ),
-        ),
-        const SizedBox(width: 10),
-
-        // 消息（带高亮）
-        Expanded(
-          child: _buildHighlightedMessage(displayMessage, alpha),
-        ),
-      ],
-    );
-
-    if (isExpandedItem) {
-      final controller = FlyoutController();
-      return FlyoutTarget(
-        controller: controller,
-        child: GestureDetector(
-          onSecondaryTapUp: (details) {
-            controller.showFlyout(
-              position: details.globalPosition,
-              builder: (ctx) => MenuFlyout(
-                items: [
-                  MenuFlyoutItem(
-                    leading: Icon(FluentIcons.copy),
-                    text: Text(t.logContextCopySingle),
-                    onPressed: () {
-                      Clipboard.setData(ClipboardData(
-                        text:
-                            '[${log.formattedTime}] [${log.levelString}] [${log.source}] ${log.message}',
-                      ));
-                      Navigator.pop(ctx);
-                    },
-                  ),
-                ],
-              ),
-            );
-          },
-          child: Container(
-            padding: const EdgeInsets.symmetric(vertical: 2),
-            color: Colors.transparent,
-            child: content,
-          ),
-        ),
-      );
-    }
-
-    return content;
-  }
-
-  Widget _buildHighlightedMessage(String message, double alpha) {
-    final matches = _resolveHighlightMatches(message).toList(growable: false);
-
-    if (matches.isEmpty) {
-      return Text(
-        message,
-        style: TextStyle(
-          color: AppTheme.textPrimary.withValues(alpha: alpha),
-          fontSize: 12,
-        ),
-      );
-    }
-
-    // 限制匹配数量，防止极端情况下的性能问题
-    if (matches.length > 50) {
-      matches.removeRange(50, matches.length);
-    }
-
-    // 按位置排序，搜索匹配优先
-    matches.sort((a, b) {
-      if (a.start != b.start) return a.start.compareTo(b.start);
-      // 搜索匹配优先
-      if (a.isSearch && !b.isSearch) return -1;
-      if (!a.isSearch && b.isSearch) return 1;
-      return 0;
-    });
-
-    final spans = <TextSpan>[];
-    int lastEnd = 0;
-
-    for (final match in matches) {
-      if (match.start < lastEnd) continue; // 跳过重叠
-
-      if (match.start > lastEnd) {
-        spans.add(TextSpan(
-          text: message.substring(lastEnd, match.start),
-          style:
-              TextStyle(color: AppTheme.textPrimary.withValues(alpha: alpha)),
-        ));
-      }
-
-      // 根据类型决定样式
-      TextStyle highlightStyle;
-      if (match.isSearch) {
-        // 搜索高亮：黄色背景，黑色文字
-        highlightStyle = TextStyle(
-          color: Colors.black,
-          backgroundColor: match.color.withValues(alpha: 0.85),
-          fontWeight: FontWeight.bold,
-        );
-      } else if (match.type == _HighlightType.error) {
-        // 错误：红色背景
-        highlightStyle = TextStyle(
-          color: match.color,
-          backgroundColor: match.color.withValues(alpha: 0.15),
-          fontWeight: FontWeight.w600,
-        );
-      } else if (match.type == _HighlightType.success) {
-        // 成功：绿色背景
-        highlightStyle = TextStyle(
-          color: match.color,
-          backgroundColor: match.color.withValues(alpha: 0.15),
-          fontWeight: FontWeight.w600,
-        );
-      } else if (match.type == _HighlightType.warning) {
-        // 警告：橙色背景
-        highlightStyle = TextStyle(
-          color: match.color,
-          backgroundColor: match.color.withValues(alpha: 0.15),
-          fontWeight: FontWeight.w600,
-        );
-      } else if (match.type == _HighlightType.url) {
-        // URL：下划线
-        highlightStyle = TextStyle(
-          color: match.color,
-          decoration: TextDecoration.underline,
-          decorationColor: match.color.withValues(alpha: 0.5),
-        );
-      } else if (match.type == _HighlightType.path) {
-        // 路径：斜体
-        highlightStyle = TextStyle(
-          color: match.color,
-          fontStyle: FontStyle.italic,
-        );
-      } else if (match.type == _HighlightType.step) {
-        // 步骤指示器：加粗 + 背景
-        highlightStyle = TextStyle(
-          color: match.color,
-          backgroundColor: match.color.withValues(alpha: 0.12),
-          fontWeight: FontWeight.w700,
-          fontFamily: 'Courier New',
-        );
-      } else if (match.type == _HighlightType.keyValue) {
-        // 键值对：等宽字体
-        highlightStyle = TextStyle(
-          color: match.color,
-          fontFamily: 'Courier New',
-        );
-      } else {
-        // 默认：仅颜色
-        highlightStyle = TextStyle(
-          color: match.color,
-        );
-      }
-
-      spans.add(TextSpan(
-        text: message.substring(match.start, match.end),
-        style: highlightStyle,
-      ));
-      lastEnd = match.end;
-    }
-
-    if (lastEnd < message.length) {
-      spans.add(TextSpan(
-        text: message.substring(lastEnd),
-        style: TextStyle(color: AppTheme.textPrimary.withValues(alpha: alpha)),
-      ));
-    }
-
-    return RichText(
-      text: TextSpan(
-        style: const TextStyle(fontSize: 12),
-        children: spans,
-      ),
-    );
-  }
-
-  void _showFilterMenu(BuildContext context) {
-    showDialog(
-      context: context,
-      builder: (ctx) => ContentDialog(
-        title: Text(t.logFilterLevelTitle),
-        content: RadioGroup<LogLevel?>(
-          groupValue: _filterLevel,
-          onChanged: (value) {
-            setState(() => _filterLevel = value);
-            Navigator.pop(ctx);
-          },
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (final item in [
-                (null, t.logFilterAllLabel, AppTheme.textPrimary),
-                (LogLevel.debug, 'DEBUG', const Color(0xFFB794F6)), // 淡紫色
-                (LogLevel.info, 'INFO', Colors.blue),
-                (LogLevel.warning, 'WARNING', Colors.orange),
-                (LogLevel.error, 'ERROR', Colors.red),
-              ])
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: RadioButton<LogLevel?>(
-                    value: item.$1,
-                    content: Row(
-                      children: [
-                        if (item.$1 != null)
-                          Container(
-                            width: 10,
-                            height: 10,
-                            margin: const EdgeInsets.only(right: 8),
-                            decoration: BoxDecoration(
-                              color: item.$3,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                        Text(item.$2),
-                      ],
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-        actions: [
-          Button(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(t.logDialogClose)),
-        ],
-      ),
-    );
-  }
-
-  void _showSourceFilterMenu(BuildContext context) {
-    final logger = context.read<AppLoggerService>();
-    // 从日志中动态收集所有 source 标签及其计数
-    final sourceCounts = <String, int>{};
-    for (final log in logger.logs) {
-      if (!_shouldShowLogEntry(log)) {
-        continue;
-      }
-      sourceCounts[log.source] = (sourceCounts[log.source] ?? 0) + 1;
-    }
-
-    // 分类标签
-    // App 类：应用程序逻辑
-    const appTagNames = {'App', 'Update', 'PopupTest'};
-    // 系统类：Flutter 框架 / Zone / Console 等
-    const systemTagNames = {'Console', 'Zone'};
-    // 其余归为 Kernel 类（下载核心）
-    final kernelTags = sourceCounts.keys
-        .where((s) => !appTagNames.contains(s) && !systemTagNames.contains(s))
-        .toList()
-      ..sort();
-    final appTags = sourceCounts.keys
-        .where((s) => appTagNames.contains(s))
-        .toList()
-      ..sort();
-    final systemTags = sourceCounts.keys
-        .where((s) => systemTagNames.contains(s))
-        .toList()
-      ..sort();
-
-    var tempFilterSource = _filterSource;
-    var tempFilterTags = Set<String>.from(_filterTags);
-    var kernelExpanded = false;
-    var appExpanded = false;
-    var systemExpanded = false;
-
-    showDialog(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) {
-          final isAll = tempFilterSource == null && tempFilterTags.isEmpty;
-          final isKernelAll =
-              tempFilterSource == 'Kernel' && tempFilterTags.isEmpty;
-          final isAppAll = tempFilterSource == 'App' && tempFilterTags.isEmpty;
-          final isSystemAll =
-              tempFilterSource == 'System' && tempFilterTags.isEmpty;
-
-          // 计算分类下选中的 tag 数
-          final kernelSelectedCount =
-              tempFilterTags.where((t) => kernelTags.contains(t)).length;
-          final appSelectedCount =
-              tempFilterTags.where((t) => appTags.contains(t)).length;
-          final systemSelectedCount =
-              tempFilterTags.where((t) => systemTags.contains(t)).length;
-
-          Widget buildTagRow(String tag, int count) {
-            final selected = tempFilterTags.contains(tag);
-            return GestureDetector(
-              onTap: () {
-                setDialogState(() {
-                  tempFilterSource = null;
-                  if (selected) {
-                    tempFilterTags.remove(tag);
-                  } else {
-                    tempFilterTags.add(tag);
-                  }
-                });
-              },
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                margin: const EdgeInsets.only(bottom: 2),
-                decoration: BoxDecoration(
-                  color: selected
-                      ? AppTheme.accentPrimary.withValues(alpha: 0.15)
-                      : Colors.transparent,
-                  borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-                ),
-                child: Row(
-                  children: [
-                    Checkbox(
-                      checked: selected,
-                      onChanged: (checked) {
-                        setDialogState(() {
-                          tempFilterSource = null;
-                          if (checked == true) {
-                            tempFilterTags.add(tag);
-                          } else {
-                            tempFilterTags.remove(tag);
-                          }
-                        });
-                      },
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(tag,
-                          style: TextStyle(
-                            fontSize: 13,
-                            color: selected
-                                ? AppTheme.accentLight
-                                : AppTheme.textPrimary,
-                          )),
-                    ),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 6, vertical: 2),
-                      decoration: BoxDecoration(
-                        color: AppTheme.bgLayer2.withValues(alpha: 0.6),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        '$count',
-                        style: TextStyle(
-                            fontSize: 11, color: AppTheme.textTertiary),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          }
-
-          Widget buildCategoryHeader({
-            required String title,
-            required String subtitle,
-            required int tagCount,
-            required int selectedCount,
-            required bool expanded,
-            required bool isAllSelected,
-            required VoidCallback onToggleExpand,
-            required VoidCallback onSelectAll,
-          }) {
-            return Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                GestureDetector(
-                  onTap: onToggleExpand,
-                  child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: isAllSelected
-                          ? AppTheme.accentPrimary.withValues(alpha: 0.1)
-                          : Colors.transparent,
-                      borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          expanded
-                              ? FluentIcons.chevron_down
-                              : FluentIcons.chevron_right,
-                          size: 12,
-                          color: AppTheme.textTertiary,
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Row(
-                                children: [
-                                  Text(title,
-                                      style: TextStyle(
-                                        fontWeight: FontWeight.w600,
-                                        fontSize: 13,
-                                        color: isAllSelected
-                                            ? AppTheme.accentLight
-                                            : AppTheme.textPrimary,
-                                      )),
-                                  const SizedBox(width: 6),
-                                  if (selectedCount > 0 && !isAllSelected)
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 5, vertical: 1),
-                                      decoration: BoxDecoration(
-                                        color: AppTheme.accentPrimary
-                                            .withValues(alpha: 0.2),
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                      child: Text(
-                                        '$selectedCount/$tagCount',
-                                        style: TextStyle(
-                                            fontSize: 10,
-                                            color: AppTheme.accentLight),
-                                      ),
-                                    ),
-                                ],
-                              ),
-                              Text(subtitle,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: AppTheme.textTertiary,
-                                  )),
-                            ],
-                          ),
-                        ),
-                        // 全选按钮
-                        GestureDetector(
-                          onTap: onSelectAll,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 8, vertical: 4),
-                            decoration: BoxDecoration(
-                              color: isAllSelected
-                                  ? AppTheme.accentPrimary
-                                      .withValues(alpha: 0.2)
-                                  : AppTheme.bgLayer2.withValues(alpha: 0.5),
-                              borderRadius:
-                                  BorderRadius.circular(AppTheme.radiusSm),
-                              border: isAllSelected
-                                  ? Border.all(
-                                      color: AppTheme.accentPrimary
-                                          .withValues(alpha: 0.3))
-                                  : null,
-                            ),
-                            child: Text(
-                              t.logFilterAllLabel,
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: isAllSelected
-                                    ? AppTheme.accentLight
-                                    : AppTheme.textSecondary,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            );
-          }
-
-          return ContentDialog(
-            title: Text(t.logSourceFilterTitle),
-            content: ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 420, maxWidth: 340),
-              child: SmoothSingleChildScrollView(
-                config: SmoothScrollConfig.fast,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // 全部
-                    GestureDetector(
-                      onTap: () {
-                        setDialogState(() {
-                          tempFilterSource = null;
-                          tempFilterTags.clear();
-                        });
-                      },
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 10, vertical: 8),
-                        decoration: BoxDecoration(
-                          color: isAll
-                              ? AppTheme.accentPrimary.withValues(alpha: 0.15)
-                              : Colors.transparent,
-                          borderRadius:
-                              BorderRadius.circular(AppTheme.radiusSm),
-                        ),
-                        child: Row(
-                          children: [
-                            RadioGroup<bool>(
-                              groupValue: isAll,
-                              onChanged: (_) {
-                                setDialogState(() {
-                                  tempFilterSource = null;
-                                  tempFilterTags.clear();
-                                });
-                              },
-                              child: const RadioButton<bool>(value: true),
-                            ),
-                            const SizedBox(width: 8),
-                            Text(t.logFilterAllLabel,
-                                style: TextStyle(
-                                  fontSize: 13,
-                                  color: isAll
-                                      ? AppTheme.accentLight
-                                      : AppTheme.textPrimary,
-                                )),
-                            const Spacer(),
-                            Text(
-                                t.logSourceTotalCount(sourceCounts.values
-                                    .fold<int>(0, (a, b) => a + b)),
-                                style: TextStyle(
-                                    fontSize: 11,
-                                    color: AppTheme.textTertiary)),
-                          ],
-                        ),
-                      ),
-                    ),
-
-                    const SizedBox(height: 6),
-                    Divider(
-                        style: DividerThemeData(
-                      decoration: BoxDecoration(
-                          color: AppTheme.borderSubtle.withValues(alpha: 0.3)),
-                    )),
-                    const SizedBox(height: 6),
-
-                    // Kernel 分类
-                    buildCategoryHeader(
-                      title: t.logSourceCategoryKernel,
-                      subtitle: t.logSourceKernelSubtitle(kernelTags.length),
-                      tagCount: kernelTags.length,
-                      selectedCount: kernelSelectedCount,
-                      expanded: kernelExpanded,
-                      isAllSelected: isKernelAll,
-                      onToggleExpand: () => setDialogState(
-                          () => kernelExpanded = !kernelExpanded),
-                      onSelectAll: () {
-                        setDialogState(() {
-                          tempFilterSource = 'Kernel';
-                          tempFilterTags.clear();
-                        });
-                      },
-                    ),
-                    // 展开的 tag 列表
-                    if (kernelExpanded && kernelTags.isNotEmpty)
-                      Padding(
-                        padding: const EdgeInsets.only(left: 20, top: 4),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            for (final tag in kernelTags)
-                              buildTagRow(tag, sourceCounts[tag] ?? 0),
-                          ],
-                        ),
-                      ),
-
-                    const SizedBox(height: 6),
-                    Divider(
-                        style: DividerThemeData(
-                      decoration: BoxDecoration(
-                          color: AppTheme.borderSubtle.withValues(alpha: 0.3)),
-                    )),
-                    const SizedBox(height: 6),
-
-                    // App 分类
-                    buildCategoryHeader(
-                      title: t.logSourceCategoryApp,
-                      subtitle: t.logSourceAppSubtitle(appTags.length),
-                      tagCount: appTags.length,
-                      selectedCount: appSelectedCount,
-                      expanded: appExpanded,
-                      isAllSelected: isAppAll,
-                      onToggleExpand: () =>
-                          setDialogState(() => appExpanded = !appExpanded),
-                      onSelectAll: () {
-                        setDialogState(() {
-                          tempFilterSource = 'App';
-                          tempFilterTags.clear();
-                        });
-                      },
-                    ),
-                    if (appExpanded && appTags.isNotEmpty)
-                      Padding(
-                        padding: const EdgeInsets.only(left: 20, top: 4),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            for (final tag in appTags)
-                              buildTagRow(tag, sourceCounts[tag] ?? 0),
-                          ],
-                        ),
-                      ),
-
-                    // System 分类（仅在有系统标签时显示）
-                    if (systemTags.isNotEmpty) ...[
-                      const SizedBox(height: 6),
-                      Divider(
-                          style: DividerThemeData(
-                        decoration: BoxDecoration(
-                            color:
-                                AppTheme.borderSubtle.withValues(alpha: 0.3)),
-                      )),
-                      const SizedBox(height: 6),
-                      buildCategoryHeader(
-                        title: t.logSourceCategorySystem,
-                        subtitle: t.logSourceSystemSubtitle(systemTags.length),
-                        tagCount: systemTags.length,
-                        selectedCount: systemSelectedCount,
-                        expanded: systemExpanded,
-                        isAllSelected: isSystemAll,
-                        onToggleExpand: () => setDialogState(
-                            () => systemExpanded = !systemExpanded),
-                        onSelectAll: () {
-                          setDialogState(() {
-                            tempFilterSource = 'System';
-                            tempFilterTags.clear();
-                          });
-                        },
-                      ),
-                      if (systemExpanded)
-                        Padding(
-                          padding: const EdgeInsets.only(left: 20, top: 4),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              for (final tag in systemTags)
-                                buildTagRow(tag, sourceCounts[tag] ?? 0),
-                            ],
-                          ),
-                        ),
-                    ],
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              Button(
-                onPressed: () {
-                  setState(() {
-                    _filterSource = tempFilterSource;
-                    _filterTags = tempFilterTags;
-                  });
-                  Navigator.pop(ctx);
-                },
-                child: Text(t.logDialogOk),
-              ),
-              Button(
-                onPressed: () => Navigator.pop(ctx),
-                child: Text(t.logDialogCancel),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-  }
-
-  void _showTimeRangeDialog(BuildContext context) {
-    DateTime? tempStart = _startTime;
-    DateTime? tempEnd = _endTime;
-
-    showDialog(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => ContentDialog(
-          title: Text(t.logTimeRangeTitle),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(t.logTimeRangeQuickSelectLabel,
-                  style: TextStyle(fontWeight: FontWeight.w600)),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final preset in [
-                    (t.logTimeRangePreset1Hour, const Duration(hours: 1)),
-                    (t.logTimeRangePreset30Min, const Duration(minutes: 30)),
-                    (t.logTimeRangePreset10Min, const Duration(minutes: 10)),
-                    (t.logTimeRangePreset5Min, const Duration(minutes: 5)),
-                  ])
-                    Button(
-                      onPressed: () {
-                        setDialogState(() {
-                          tempStart = DateTime.now().subtract(preset.$2);
-                          tempEnd = null;
-                        });
-                      },
-                      child: Text(preset.$1),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(t.logTimeRangeStartLabel),
-                        const SizedBox(height: 4),
-                        Text(
-                          tempStart?.toString().substring(0, 19) ??
-                              t.logTimeRangeNotSet,
-                          style: TextStyle(
-                              color: AppTheme.textSecondary, fontSize: 12),
-                        ),
-                      ],
-                    ),
-                  ),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(t.logTimeRangeEndLabel),
-                        const SizedBox(height: 4),
-                        Text(
-                          tempEnd?.toString().substring(0, 19) ??
-                              t.logTimeRangeNow,
-                          style: TextStyle(
-                              color: AppTheme.textSecondary, fontSize: 12),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          ),
-          actions: [
-            Button(
-              onPressed: () {
-                setDialogState(() {
-                  tempStart = null;
-                  tempEnd = null;
-                });
-              },
-              child: Text(t.logDialogClear),
-            ),
-            FilledButton(
-              onPressed: () {
-                setState(() {
-                  _startTime = tempStart;
-                  _endTime = tempEnd;
-                });
-                Navigator.pop(ctx);
-              },
-              child: Text(t.logDialogApply),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _showRegexRulesDialog(BuildContext context) {
-    showDialog(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => ContentDialog(
-          title: Text(t.logRulesDialogTitle),
-          content: SizedBox(
-            width: 450,
-            height: 400,
-            child: SmoothSingleChildScrollView(
-              config: SmoothScrollConfig.fast,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  // 内置规则
-                  Row(
-                    children: [
-                      Icon(FluentIcons.lightning_bolt,
-                          size: 14, color: AppTheme.accentLight),
-                      const SizedBox(width: 6),
-                      Text(t.logRulesBuiltinTitle,
-                          style: TextStyle(fontWeight: FontWeight.w600)),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      for (final type in _HighlightType.values
-                          .where((t) => t != _HighlightType.custom))
-                        _buildBuiltinRuleChip(type, setDialogState),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  Container(
-                    width: double.infinity,
-                    height: 1,
-                    color: AppTheme.borderSubtle.withValues(alpha: 0.3),
-                  ),
-                  const SizedBox(height: 16),
-                  // 自定义规则
-                  Row(
-                    children: [
-                      Icon(FluentIcons.code,
-                          size: 14, color: AppTheme.accentLight),
-                      const SizedBox(width: 6),
-                      Text(t.logRulesCustomTitle,
-                          style: TextStyle(fontWeight: FontWeight.w600)),
-                      const Spacer(),
-                      Button(
-                        onPressed: () =>
-                            _showAddCustomRuleDialog(ctx, setDialogState),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(FluentIcons.add, size: 12),
-                            SizedBox(width: 4),
-                            Text(t.logRulesAddButton),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 8),
-                  if (_customRules.isEmpty)
-                    Container(
-                      padding: const EdgeInsets.all(16),
-                      decoration: BoxDecoration(
-                        color: AppTheme.bgLayer2.withValues(alpha: 0.3),
-                        borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-                      ),
-                      child: Center(
-                        child: Text(
-                          t.logRulesCustomEmpty,
-                          style: TextStyle(
-                              color: AppTheme.textTertiary, fontSize: 12),
-                        ),
-                      ),
-                    )
-                  else
-                    for (int i = 0; i < _customRules.length; i++)
-                      Container(
-                        margin: const EdgeInsets.only(bottom: 6),
-                        padding: const EdgeInsets.all(10),
-                        decoration: BoxDecoration(
-                          color: AppTheme.cardBackground(
-                              darkAlpha: 0.5, lightAlpha: 0.5),
-                          borderRadius:
-                              BorderRadius.circular(AppTheme.radiusMd),
-                          border: Border.all(
-                              color:
-                                  AppTheme.borderSubtle.withValues(alpha: 0.3)),
-                        ),
-                        child: Row(
-                          children: [
-                            Checkbox(
-                              checked: _customRules[i].enabled,
-                              onChanged: (v) {
-                                setDialogState(() {
-                                  _customRules[i] =
-                                      _customRules[i].copyWith(enabled: v);
-                                });
-                                setState(() {});
-                                _saveRegexRules();
-                              },
-                            ),
-                            const SizedBox(width: 8),
-                            Container(
-                              width: 14,
-                              height: 14,
-                              decoration: BoxDecoration(
-                                color: _customRules[i].highlightColor ??
-                                    AppTheme.accentLight,
-                                borderRadius: BorderRadius.circular(3),
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    _customRules[i].name,
-                                    style: const TextStyle(
-                                        fontWeight: FontWeight.w500,
-                                        fontSize: 13),
-                                  ),
-                                  const SizedBox(height: 2),
-                                  Text(
-                                    _customRules[i].pattern,
-                                    style: TextStyle(
-                                      color: AppTheme.textTertiary,
-                                      fontSize: 11,
-                                      fontFamily: 'Courier New',
-                                    ),
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ],
-                              ),
-                            ),
-                            IconButton(
-                              icon: Icon(FluentIcons.delete,
-                                  size: 14, color: AppTheme.statusError),
-                              onPressed: () {
-                                setDialogState(() {
-                                  _customRules.removeAt(i);
-                                });
-                                setState(() {});
-                                _saveRegexRules();
-                              },
-                            ),
-                          ],
-                        ),
-                      ),
-                  const SizedBox(height: 12),
-                  // 颜色图例
-                  Container(
-                    padding: const EdgeInsets.all(10),
-                    decoration: BoxDecoration(
-                      color: AppTheme.bgLayer1.withValues(alpha: 0.5),
-                      borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-                    ),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(t.logRulesLegendTitle,
-                            style: TextStyle(
-                                color: AppTheme.textTertiary, fontSize: 11)),
-                        const SizedBox(height: 6),
-                        Wrap(
-                          spacing: 12,
-                          runSpacing: 4,
-                          children: [
-                            _buildLegendItem(
-                                t.logRulesLegendUrl, const Color(0xFF60CDFF)),
-                            _buildLegendItem(
-                                t.logRulesLegendPath, const Color(0xFF89D185)),
-                            _buildLegendItem(
-                                t.logRulesLegendIp, const Color(0xFFDCDCAA)),
-                            _buildLegendItem(t.logRulesLegendNumber,
-                                const Color(0xFFB5CEA8)),
-                            _buildLegendItem(
-                                t.logRulesLegendError, const Color(0xFFFF6B6B)),
-                            _buildLegendItem(t.logRulesLegendSuccess,
-                                const Color(0xFF6CCB5F)),
-                            _buildLegendItem(t.logRulesLegendWarning,
-                                const Color(0xFFFFB900)),
-                            _buildLegendItem(
-                                t.logRulesLegendHttp, const Color(0xFF569CD6)),
-                            _buildLegendItem(
-                                t.logRulesLegendStep, const Color(0xFFD4A0FF)),
-                            _buildLegendItem(
-                                t.logRulesLegendPid, const Color(0xFF9CDCFE)),
-                            _buildLegendItem(t.logRulesLegendKeyValue,
-                                const Color(0xFFCE9178)),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            Button(
-                onPressed: () => Navigator.pop(ctx),
-                child: Text(t.logDialogClose)),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildBuiltinRuleChip(
-      _HighlightType type, StateSetter setDialogState) {
-    final rule = _builtinRules.firstWhere((r) => r.type == type,
-        orElse: () => _builtinRules.first);
-    final enabled = _builtinRuleEnabled[type] ?? false;
-
-    return GestureDetector(
-      onTap: () {
-        setDialogState(() {
-          _builtinRuleEnabled[type] = !enabled;
-        });
-        setState(() {});
-        _saveBuiltinRuleStates();
-      },
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 150),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        decoration: BoxDecoration(
-          color: enabled
-              ? rule.color.withValues(alpha: 0.2)
-              : AppTheme.bgLayer2.withValues(alpha: 0.5),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-            color: enabled
-                ? rule.color.withValues(alpha: 0.5)
-                : AppTheme.borderSubtle.withValues(alpha: 0.3),
-          ),
-        ),
-        child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             Container(
-              width: 8,
-              height: 8,
+              width: 56,
+              height: 56,
               decoration: BoxDecoration(
-                color: enabled ? rule.color : AppTheme.textTertiary,
-                shape: BoxShape.circle,
+                color: AppTheme.bgLayer2.withValues(
+                  alpha: palette.isDark ? 0.55 : 0.75,
+                ),
+                borderRadius: BorderRadius.circular(AppTheme.radiusXl),
+                border: Border.all(color: palette.consoleSurfaceBorder),
               ),
+              child: Icon(icon, size: 24, color: AppTheme.textTertiary),
             ),
-            const SizedBox(width: 6),
+            const SizedBox(height: 14),
             Text(
-              rule.name,
+              title,
               style: TextStyle(
-                fontSize: 12,
-                color: enabled ? rule.color : AppTheme.textTertiary,
-                fontWeight: enabled ? FontWeight.w500 : FontWeight.normal,
+                fontSize: 14.5,
+                fontWeight: FontWeight.w600,
+                color: AppTheme.textPrimary,
               ),
             ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildLegendItem(String label, Color color) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Container(
-          width: 10,
-          height: 10,
-          decoration: BoxDecoration(
-            color: color,
-            borderRadius: BorderRadius.circular(2),
-          ),
-        ),
-        const SizedBox(width: 4),
-        Text(label,
-            style: TextStyle(color: AppTheme.textSecondary, fontSize: 10)),
-      ],
-    );
-  }
-
-  void _showAddCustomRuleDialog(
-      BuildContext parentCtx, StateSetter parentSetState) {
-    final nameController = TextEditingController();
-    final patternController = TextEditingController();
-    Color selectedColor = AppTheme.accentLight;
-
-    final colors = [
-      const Color(0xFF60CDFF),
-      const Color(0xFF89D185),
-      const Color(0xFFDCDCAA),
-      const Color(0xFFB5CEA8),
-      const Color(0xFFCE9178),
-      const Color(0xFFB794F6),
-      const Color(0xFFFF6B6B),
-      const Color(0xFF6CCB5F),
-      const Color(0xFFFFB900),
-      const Color(0xFF569CD6),
-    ];
-
-    showDialog(
-      context: parentCtx,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => ContentDialog(
-          title: Text(t.logAddRuleTitle),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(t.logAddRuleNameLabel),
-              const SizedBox(height: 4),
-              TextBox(
-                controller: nameController,
-                placeholder: t.logAddRuleNamePlaceholder,
-              ),
-              const SizedBox(height: 12),
-              Text(t.logAddRulePatternLabel),
-              const SizedBox(height: 4),
-              TextBox(
-                controller: patternController,
-                placeholder: t.logAddRulePatternPlaceholder,
-                style: const TextStyle(fontFamily: 'Courier New'),
-              ),
-              const SizedBox(height: 12),
-              Text(t.logAddRuleColorLabel),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  for (final color in colors)
-                    GestureDetector(
-                      onTap: () => setDialogState(() => selectedColor = color),
-                      child: Container(
-                        width: 28,
-                        height: 28,
-                        decoration: BoxDecoration(
-                          color: color,
-                          borderRadius: BorderRadius.circular(6),
-                          border: selectedColor == color
-                              ? Border.all(color: Colors.white, width: 2)
-                              : null,
-                          boxShadow: selectedColor == color
-                              ? [
-                                  BoxShadow(
-                                      color: color.withValues(alpha: 0.5),
-                                      blurRadius: 8)
-                                ]
-                              : null,
-                        ),
-                      ),
-                    ),
-                ],
-              ),
-            ],
-          ),
-          actions: [
-            Button(
-                onPressed: () => Navigator.pop(ctx),
-                child: Text(t.logDialogCancel)),
-            FilledButton(
-              onPressed: () {
-                if (nameController.text.isNotEmpty &&
-                    patternController.text.isNotEmpty) {
-                  // 验证正则表达式
-                  try {
-                    RegExp(patternController.text);
-                    parentSetState(() {
-                      _customRules.add(CustomRegexRule(
-                        name: nameController.text,
-                        pattern: patternController.text,
-                        highlightColor: selectedColor,
-                      ));
-                    });
-                    setState(() {});
-                    _saveRegexRules();
-                    Navigator.pop(ctx);
-                  } catch (e) {
-                    // 正则无效
-                    showDialog(
-                      context: ctx,
-                      builder: (c) => ContentDialog(
-                        title: Text(t.logAddRuleInvalidTitle),
-                        content: Text(t.logAddRuleInvalidMessage(e)),
-                        actions: [
-                          Button(
-                              onPressed: () => Navigator.pop(c),
-                              child: Text(t.logDialogOk)),
-                        ],
-                      ),
-                    );
-                  }
-                }
-              },
-              child: Text(t.logRulesAddButton),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _showArchiveDialog(BuildContext context) {
-    final isCurrentView = _activeLogView == _LogViewMode.current;
-
-    showDialog(
-      context: context,
-      builder: (ctx) => ContentDialog(
-        title: Text(t.logArchiveTitle),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(t.logArchivePrompt),
-            const SizedBox(height: 12),
-            Button(
-              onPressed: () {
-                Navigator.pop(ctx);
-                if (isCurrentView) {
-                  _exportAllLogs(context);
-                } else {
-                  _exportFullLog(context);
-                }
-              },
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(FluentIcons.save, size: 16),
-                  SizedBox(width: 8),
-                  Text(
-                    isCurrentView
-                        ? t.logArchiveExportAll
-                        : t.logArchiveExportFull,
-                  ),
-                ],
+            const SizedBox(height: 5),
+            Text(
+              subtitle,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: AppTheme.textTertiary,
               ),
             ),
-            if (isCurrentView) ...[
-              const SizedBox(height: 8),
-              Button(
-                onPressed: () {
-                  Navigator.pop(ctx);
-                  _exportFilteredLogs(context);
-                },
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(FluentIcons.filter, size: 16),
-                    SizedBox(width: 8),
-                    Text(_buildFilteredExportLabel()),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 8),
-              Button(
-                onPressed: () {
-                  Navigator.pop(ctx);
-                  _exportBookmarkedLogs(context);
-                },
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(FluentIcons.single_bookmark, size: 16),
-                    const SizedBox(width: 8),
-                    Text(t.logArchiveExportBookmarked(_bookmarkedIds.length)),
-                  ],
-                ),
+            if (actionLabel != null && onAction != null) ...[
+              const SizedBox(height: 14),
+              FilledButton(
+                onPressed: onAction,
+                child: Text(actionLabel),
               ),
             ],
           ],
         ),
-        actions: [
-          Button(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(t.logDialogCancel)),
-        ],
       ),
     );
   }
-
-  void _showClearConfirmDialog(BuildContext context) {
-    showDialog(
-      context: context,
-      builder: (ctx) => ContentDialog(
-        title: Text(t.logClearConfirmTitle),
-        content: Text(t.logClearConfirmMessage),
-        actions: [
-          Button(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(t.logDialogCancel)),
-          FilledButton(
-            style: ButtonStyle(
-              backgroundColor: WidgetStateProperty.all(AppTheme.statusError),
-            ),
-            onPressed: () {
-              context.read<AppLoggerService>().clear();
-              _bookmarkedIds.clear();
-              _expandedGroupIds.clear();
-              Navigator.pop(ctx);
-            },
-            child: Text(t.logClearConfirmButton),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _exportFilteredLogs(BuildContext context) async {
-    final logger = context.read<AppLoggerService>();
-    await _exportLogEntries(
-      context,
-      _applyActiveFilters(logger.logs),
-      fileStem: 'log_filtered',
-    );
-  }
-
-  Future<void> _exportBookmarkedLogs(BuildContext context) async {
-    final logger = context.read<AppLoggerService>();
-    final logs = logger.logs.where((l) {
-      final id = '${l.timestamp.millisecondsSinceEpoch}_${l.message.hashCode}';
-      return _bookmarkedIds.contains(id);
-    }).toList();
-
-    await _exportLogEntries(
-      context,
-      logs,
-      fileStem: 'log_bookmarked',
-    );
-  }
-}
-
-class _LogViewTabButton extends StatefulWidget {
-  const _LogViewTabButton({
-    required this.icon,
-    required this.label,
-    required this.isSelected,
-    required this.onTap,
-  });
-
-  final IconData icon;
-  final String label;
-  final bool isSelected;
-  final VoidCallback onTap;
-
-  @override
-  State<_LogViewTabButton> createState() => _LogViewTabButtonState();
-}
-
-class _LogViewTabButtonState extends State<_LogViewTabButton> {
-  bool _isHovered = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => setState(() => _isHovered = true),
-      onExit: (_) => setState(() => _isHovered = false),
-      child: GestureDetector(
-        onTap: widget.onTap,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 104),
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 160),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-            decoration: BoxDecoration(
-              color: widget.isSelected
-                  ? AppTheme.accentPrimary.withValues(alpha: 0.14)
-                  : (_isHovered
-                      ? AppTheme.bgLayer2.withValues(alpha: 0.55)
-                      : Colors.transparent),
-              borderRadius: BorderRadius.circular(AppTheme.radiusMd),
-              border: Border.all(
-                color: widget.isSelected
-                    ? AppTheme.accentPrimary.withValues(alpha: 0.34)
-                    : (_isHovered
-                        ? AppTheme.borderSubtle.withValues(alpha: 0.55)
-                        : Colors.transparent),
-              ),
-            ),
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(
-                  widget.icon,
-                  size: 12,
-                  color: widget.isSelected
-                      ? AppTheme.accentLight
-                      : AppTheme.textSecondary,
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  widget.label,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight:
-                        widget.isSelected ? FontWeight.w600 : FontWeight.w500,
-                    color: widget.isSelected
-                        ? AppTheme.accentLight
-                        : AppTheme.textSecondary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _HighlightMatch {
-  final int start;
-  final int end;
-  final Color color;
-  final bool isSearch;
-  final _HighlightType? type;
-
-  _HighlightMatch({
-    required this.start,
-    required this.end,
-    required this.color,
-    this.isSearch = false,
-    this.type,
-  });
-}
-
-class _CompiledHighlightRule {
-  final RegExp regex;
-  final Color color;
-  final _HighlightType type;
-
-  const _CompiledHighlightRule({
-    required this.regex,
-    required this.color,
-    required this.type,
-  });
-}
-
-/// 高亮类型枚举
-enum _HighlightType {
-  url,
-  path,
-  ip,
-  number,
-  id,
-  error,
-  success,
-  warning,
-  httpMethod,
-  httpStatus,
-  time,
-  step,
-  pid,
-  keyValue,
-  custom,
-}
-
-/// 内置高亮规则
-class _BuiltinHighlightRule {
-  final String name;
-  final String pattern;
-  final Color color;
-  final _HighlightType type;
-
-  const _BuiltinHighlightRule({
-    required this.name,
-    required this.pattern,
-    required this.color,
-    required this.type,
-  });
 }

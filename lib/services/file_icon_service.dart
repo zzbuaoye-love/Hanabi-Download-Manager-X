@@ -12,6 +12,36 @@ class FileIconService {
   FileIconService._internal();
 
   final Map<String, Uint8List> _iconCache = {};
+  final Map<String, Future<Uint8List?>> _pendingExtractions = {};
+
+  static const Set<String> _perFileIconExtensions = <String>{
+    'exe',
+    'ico',
+    'lnk',
+    'scr',
+    'cur',
+    'ani',
+  };
+
+  String _cacheKey({required String fileName, String? filePath}) {
+    final ext = _getExtension(
+      (filePath != null && filePath.isNotEmpty) ? filePath : fileName,
+    );
+    if (_perFileIconExtensions.contains(ext) &&
+        filePath != null &&
+        filePath.trim().isNotEmpty) {
+      return 'file:${filePath.trim().toLowerCase()}';
+    }
+    return ext.isEmpty ? '' : 'ext:$ext';
+  }
+
+  /// 同步命中内存缓存，避免已缓存文件图标在首帧进入 loading 态并触发二次 setState 动画
+  Uint8List? peekCachedIcon({required String fileName, String? filePath}) {
+    if (!Platform.isWindows) return null;
+    final key = _cacheKey(fileName: fileName, filePath: filePath);
+    if (key.isEmpty) return null;
+    return _iconCache[key] ?? _iconCache[_getExtension(fileName)];
+  }
 
   /// 根据文件扩展名获取系统图标
   Future<Uint8List?> getIconByExtension(String extension) async {
@@ -21,45 +51,65 @@ class FileIconService {
 
     final ext = extension.toLowerCase();
     if (ext.isEmpty) return null;
+    final key = 'ext:$ext';
 
-    // 检查缓存
-    if (_iconCache.containsKey(ext)) {
-      return _iconCache[ext];
+    final cached = _iconCache[key] ?? _iconCache[ext];
+    if (cached != null) {
+      return cached;
     }
 
-    try {
-      // 在后台提取图标
-      final iconData = await _extractIconByExtension(ext);
-      if (iconData != null) {
-        _iconCache[ext] = iconData;
+    return _pendingExtractions.putIfAbsent(key, () async {
+      try {
+        final iconData = await _extractIconByExtension(ext);
+        if (iconData != null) {
+          _iconCache[key] = iconData;
+          _iconCache[ext] = iconData;
+        }
+        return iconData;
+      } catch (e) {
+        debugPrint('提取图标失败: $e');
+        return null;
+      } finally {
+        _pendingExtractions.remove(key);
       }
-      return iconData;
-    } catch (e) {
-      debugPrint('提取图标失败: $e');
-      return null;
-    }
+    });
   }
 
-  /// 根据文件路径获取系统图标
+  /// 根据文件路径获取系统图标（普通格式直接复用扩展名缓存，避免同步磁盘 stat 与重复 GDI 提取）
   Future<Uint8List?> getIconFromFile(String filePath) async {
     if (!Platform.isWindows) {
       return null;
     }
 
-    try {
-      final file = File(filePath);
-      if (!file.existsSync()) {
-        // 文件不存在，尝试从扩展名获取
-        final ext = _getExtension(filePath);
-        return await getIconByExtension(ext);
-      }
-
-      // 从实际文件提取图标
-      return await _extractIconFromFile(filePath);
-    } catch (e) {
-      debugPrint('从文件提取图标失败: $e');
-      return null;
+    final ext = _getExtension(filePath);
+    if (!_perFileIconExtensions.contains(ext)) {
+      return getIconByExtension(ext);
     }
+
+    final key = 'file:${filePath.trim().toLowerCase()}';
+    final cached = _iconCache[key];
+    if (cached != null) {
+      return cached;
+    }
+
+    return _pendingExtractions.putIfAbsent(key, () async {
+      try {
+        final exists = await File(filePath).exists();
+        if (!exists) {
+          return getIconByExtension(ext);
+        }
+        final iconData = await _extractIconFromFile(filePath);
+        if (iconData != null) {
+          _iconCache[key] = iconData;
+        }
+        return iconData ?? await getIconByExtension(ext);
+      } catch (e) {
+        debugPrint('从文件提取图标失败: $e');
+        return null;
+      } finally {
+        _pendingExtractions.remove(key);
+      }
+    });
   }
 
   String _getExtension(String fileName) {
@@ -77,7 +127,7 @@ class FileIconService {
 
   /// 从扩展名提取图标
   Future<Uint8List?> _extractIconByExtension(String extension) async {
-    return _extractIcon('.${extension}');
+    return _extractIcon('.$extension');
   }
 
   /// 从文件路径提取图标

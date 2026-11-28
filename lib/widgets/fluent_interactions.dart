@@ -214,32 +214,8 @@ class FluentInteractiveSurface extends StatelessWidget {
     if (tooltip != null && tooltip!.isNotEmpty) {
       button = Tooltip(message: tooltip!, child: button);
     }
-    return button;
-  }
-}
-
-/// 颜色补间的图标，用于交互态之间的平滑过渡。
-class _FadingIcon extends StatelessWidget {
-  const _FadingIcon({
-    required this.icon,
-    required this.color,
-    required this.size,
-  });
-
-  final IconData icon;
-  final Color color;
-  final double size;
-
-  @override
-  Widget build(BuildContext context) {
-    return TweenAnimationBuilder<Color?>(
-      tween: ColorTween(end: color),
-      duration: AppTheme.motionFast,
-      curve: AppTheme.motionStandard,
-      builder: (context, animated, _) {
-        return Icon(icon, size: size, color: animated ?? color);
-      },
-    );
+    // 独立重绘边界：悬停/按下动画只重绘当前小控件，绝不连带脏化整页或整条列表
+    return RepaintBoundary(child: button);
   }
 }
 
@@ -308,7 +284,7 @@ class FluentIconButton extends StatelessWidget {
                 : (states.isHovered || states.isPressed)
                     ? accent
                     : rest;
-        return _FadingIcon(icon: icon, color: color, size: iconSize);
+        return Icon(icon, size: iconSize, color: color);
       },
     );
   }
@@ -364,17 +340,19 @@ class FluentSubtleButton extends StatelessWidget {
         return Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            _FadingIcon(icon: icon, color: color, size: iconSize),
+            Icon(icon, size: iconSize, color: color),
             const SizedBox(width: 8),
-            AnimatedDefaultTextStyle(
-              duration: AppTheme.motionFast,
-              curve: AppTheme.motionStandard,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w400,
-                color: color,
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w400,
+                  color: color,
+                ),
               ),
-              child: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
             ),
           ],
         );

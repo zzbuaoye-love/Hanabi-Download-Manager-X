@@ -10,12 +10,14 @@ class FileIconWidget extends StatefulWidget {
   final String fileName;
   final String? filePath;
   final double size;
-  
+  final bool showSurface;
+
   const FileIconWidget({
     super.key,
     required this.fileName,
     this.filePath,
     this.size = 32,
+    this.showSurface = true,
   });
 
   @override
@@ -32,14 +34,35 @@ class _FileIconWidgetState extends State<FileIconWidget> {
   @override
   void initState() {
     super.initState();
-    _loadIcon();
+    final cached = _iconService.peekCachedIcon(
+      fileName: widget.fileName,
+      filePath: widget.filePath,
+    );
+    if (cached != null) {
+      _iconData = cached;
+      _loading = false;
+      _hasError = false;
+    } else {
+      _loadIcon();
+    }
   }
 
   @override
   void didUpdateWidget(FileIconWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.fileName != widget.fileName || oldWidget.filePath != widget.filePath) {
-      _loadIcon();
+    if (oldWidget.fileName != widget.fileName ||
+        oldWidget.filePath != widget.filePath) {
+      final cached = _iconService.peekCachedIcon(
+        fileName: widget.fileName,
+        filePath: widget.filePath,
+      );
+      if (cached != null) {
+        _iconData = cached;
+        _loading = false;
+        _hasError = false;
+      } else {
+        _loadIcon();
+      }
     }
   }
 
@@ -97,24 +120,33 @@ class _FileIconWidgetState extends State<FileIconWidget> {
         ? _buildSystemIcon(const ValueKey('system'))
         : _buildFallbackIcon(const ValueKey('fallback'));
 
+    final animatedContent = AnimatedSwitcher(
+      duration: const Duration(milliseconds: 160),
+      switchInCurve: Curves.easeOutCubic,
+      switchOutCurve: Curves.easeInCubic,
+      transitionBuilder: (child, animation) {
+        final scale = Tween<double>(begin: 0.96, end: 1.0).animate(animation);
+        return FadeTransition(
+          opacity: animation,
+          child: ScaleTransition(scale: scale, child: child),
+        );
+      },
+      child: content,
+    );
+
+    if (!widget.showSurface) {
+      return SizedBox.square(
+        dimension: widget.size,
+        child: animatedContent,
+      );
+    }
+
     return MouseRegion(
       onEnter: (_) => _setHovered(true),
       onExit: (_) => _setHovered(false),
       child: _buildIconSurface(
         isHovered: _isHovered,
-        child: AnimatedSwitcher(
-          duration: const Duration(milliseconds: 160),
-          switchInCurve: Curves.easeOutCubic,
-          switchOutCurve: Curves.easeInCubic,
-          transitionBuilder: (child, animation) {
-            final scale = Tween<double>(begin: 0.98, end: 1.0).animate(animation);
-            return FadeTransition(
-              opacity: animation,
-              child: ScaleTransition(scale: scale, child: child),
-            );
-          },
-          child: content,
-        ),
+        child: animatedContent,
       ),
     );
   }

@@ -3282,6 +3282,18 @@ class PluginAppLocalizations extends AppLocalizations {
       _string('popupDownloadTitle', _fallback.popupDownloadTitle);
 
   @override
+  String get popupDownloadRequestDetails =>
+      _string('popupDownloadRequestDetails', _fallback.popupDownloadRequestDetails);
+
+  @override
+  String get popupDownloadRequestHeaders =>
+      _string('popupDownloadRequestHeaders', _fallback.popupDownloadRequestHeaders);
+
+  @override
+  String get popupDownloadIncludedMetadata => _string(
+      'popupDownloadIncludedMetadata', _fallback.popupDownloadIncludedMetadata);
+
+  @override
   String get popupDownloadLinkLabel =>
       _string('popupDownloadLinkLabel', _fallback.popupDownloadLinkLabel);
 

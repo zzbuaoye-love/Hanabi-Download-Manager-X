@@ -1,0 +1,9 @@
+{
+  "name": "dev.zzbuaoye.hanabi",
+  "description": "Hanabi browser integration",
+  "path": "HanabiBrowserHost.exe",
+  "type": "stdio",
+  "allowed_extensions": [
+    "hanabi-download-manager-x@zzbuaoye.dev"
+  ]
+}

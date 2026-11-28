@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'app_logger_service.dart';
@@ -39,7 +38,9 @@ class NativeRenderLogService {
   String _pendingLine = '';
   bool _started = false;
   bool _polling = false;
-  bool _nativeLoggingEnabled = false;
+  // 初值设为 null（未知），确保启动时无论 C++ 侧默认开启还是关闭，
+  // 首次同步都会真实跨 MethodChannel 下发开关指令，彻底杜绝 Debug 模式下 C++ 每次点击同步写盘。
+  bool? _nativeLoggingEnabled;
 
   bool get isRunning => _started;
 
@@ -49,7 +50,7 @@ class NativeRenderLogService {
     }
 
     final shouldRun =
-        force || kDebugMode || ClientConfigService().getLogShowRenderLogs();
+        force || ClientConfigService().getLogShowRenderLogs();
     if (!shouldRun) {
       await stop();
       await _setNativeRenderLoggingEnabled(false);
@@ -57,7 +58,7 @@ class NativeRenderLogService {
     }
 
     if (_started) {
-      if (!_nativeLoggingEnabled) {
+      if (_nativeLoggingEnabled != true) {
         await _setNativeRenderLoggingEnabled(true);
       }
       return;

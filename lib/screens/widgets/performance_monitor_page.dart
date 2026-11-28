@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../../services/performance_monitor_service.dart';
 import '../../services/notification_settings_service.dart';
 import '../../services/window_effect_service.dart';
+import 'browser_extension_monitor_panel.dart';
 import '../../widgets/settings_components.dart';
 import '../../widgets/animated_notifications.dart';
 import '../../widgets/smooth_scroll_wrapper.dart';
@@ -23,7 +24,14 @@ class PerformanceMonitorPage extends StatefulWidget {
 class _PerformanceMonitorPageState extends State<PerformanceMonitorPage> {
   final _performanceMonitor = PerformanceMonitorService();
   final _notificationSettings = NotificationSettingsService();
+  int _selectedSection = 0; // 0 = App Performance, 1 = Browser Extension Monitor
   AppLocalizations get t => AppLocalizations.of(context)!;
+  bool get _isZh =>
+      Localizations.maybeLocaleOf(context)
+          ?.languageCode
+          .toLowerCase()
+          .startsWith('zh') ??
+      true;
 
   @override
   void initState() {
@@ -54,33 +62,114 @@ class _PerformanceMonitorPageState extends State<PerformanceMonitorPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // 标题和控制按钮
-          _buildHeader(context, isMonitoring),
-          const SizedBox(height: 24),
+          _buildSectionSwitcher(context),
+          const SizedBox(height: 16),
+          if (_selectedSection == 1)
+            const BrowserExtensionMonitorPanel(embedded: true)
+          else ...[
+            // 标题和控制按钮
+            _buildHeader(context, isMonitoring),
+            const SizedBox(height: 24),
 
-          // 实时数据面板
-          _buildRealtimePanel(context),
-          const SizedBox(height: 24),
+            // 实时数据面板
+            _buildRealtimePanel(context),
+            const SizedBox(height: 24),
 
-          // 统计摘要
-          _buildStatsPanel(context, stats),
-          const SizedBox(height: 24),
+            // 统计摘要
+            _buildStatsPanel(context, stats),
+            const SizedBox(height: 24),
 
-          // 重建次数统计
-          _buildRebuildStatsPanel(context, stats),
-          const SizedBox(height: 24),
+            // 重建次数统计
+            _buildRebuildStatsPanel(context, stats),
+            const SizedBox(height: 24),
 
-          // 帧时间图表
-          _buildFrameChart(context),
-          const SizedBox(height: 24),
+            // 帧时间图表
+            _buildFrameChart(context),
+            const SizedBox(height: 24),
 
-          // 当前设置信息
-          _buildSettingsInfo(context),
-          const SizedBox(height: 24),
+            // 当前设置信息
+            _buildSettingsInfo(context),
+            const SizedBox(height: 24),
 
-          // 操作按钮
-          _buildActions(context),
+            // 操作按钮
+            _buildActions(context),
+          ],
         ],
+      ),
+    );
+  }
+
+  Widget _buildSectionSwitcher(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceCard,
+        borderRadius: BorderRadius.circular(AppTheme.radiusSm),
+        border: Border.all(color: AppTheme.borderDefault),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _buildSectionTab(
+            index: 0,
+            icon: CustomIcons.FluentIcons.speed_high,
+            label: _isZh ? '客户端性能监控' : 'App Performance',
+          ),
+          const SizedBox(width: 4),
+          _buildSectionTab(
+            index: 1,
+            icon: CustomIcons.FluentIcons.globe,
+            label: _isZh ? '浏览器插件监视与日志' : 'Extension Monitor & Logs',
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSectionTab({
+    required int index,
+    required IconData icon,
+    required String label,
+  }) {
+    final isSelected = _selectedSection == index;
+    return GestureDetector(
+      onTap: () => setState(() => _selectedSection = index),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        decoration: BoxDecoration(
+          color: isSelected
+              ? AppTheme.accentPrimary.withValues(alpha: 0.16)
+              : Colors.transparent,
+          borderRadius: BorderRadius.circular(AppTheme.radiusSm - 2),
+          border: Border.all(
+            color: isSelected
+                ? AppTheme.accentPrimary.withValues(alpha: 0.45)
+                : Colors.transparent,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              icon,
+              size: 14,
+              color: isSelected
+                  ? AppTheme.accentPrimary
+                  : AppTheme.textSecondary,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: isSelected ? FontWeight.w600 : FontWeight.w400,
+                color: isSelected
+                    ? AppTheme.accentPrimary
+                    : AppTheme.textSecondary,
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

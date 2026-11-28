@@ -110,11 +110,13 @@ class _HomeScreenState extends State<HomeScreen>
   late Animation<double> _widthAnimation;
   bool _isMaximized = false;
 
-  // 当前选中的页面标识符
+  // 当前选中的页面标识符与已访问页面集合（懒加载挂载：未访问的重型页不参与构建与侧边栏缩放重排）
   String _currentPageId = _pageDownloading;
+  final Set<String> _visitedPageIds = <String>{_pageDownloading};
 
-  // 窗口大小监听
+  // 窗口大小监听与空闲页面分批预热
   Timer? _windowSizeCheckTimer;
+  Timer? _prewarmTimer;
   bool _forcedUpdateDialogShown = false;
   int _lastHandledMainWindowCommandToken = 0;
   final PluginDiagnosticLogger _diag = PluginDiagnosticLogger();
@@ -417,6 +419,7 @@ class _HomeScreenState extends State<HomeScreen>
       _startWindowSizeMonitoring();
       _checkForUpdates();
       _handleMainWindowCommand();
+      _scheduleIdlePagePrewarm();
     });
     windowManager.addListener(this);
     _initIsMaximized();
@@ -695,7 +698,39 @@ class _HomeScreenState extends State<HomeScreen>
     mainWindowCommandService.removeListener(_handleMainWindowCommand);
     _sidebarController.dispose();
     _windowSizeCheckTimer?.cancel();
+    _prewarmTimer?.cancel();
     super.dispose();
+  }
+
+  /// 首帧稳定后，在空闲时段逐页预热常用页面（避免首次点击时现场构建千行子树）
+  void _scheduleIdlePagePrewarm() {
+    const prewarmQueue = <String>[
+      _pageCompleted,
+      _pageSettings,
+      _pagePlugins,
+      _pageLog,
+    ];
+    var cursor = 0;
+
+    void step() {
+      if (!mounted) return;
+      if (AppPowerModeService().isBackground) return;
+      while (cursor < prewarmQueue.length &&
+          _visitedPageIds.contains(prewarmQueue[cursor])) {
+        cursor++;
+      }
+      if (cursor >= prewarmQueue.length) return;
+
+      final targetId = prewarmQueue[cursor++];
+      setState(() {
+        _visitedPageIds.add(targetId);
+      });
+      if (cursor < prewarmQueue.length) {
+        _prewarmTimer = Timer(const Duration(milliseconds: 220), step);
+      }
+    }
+
+    _prewarmTimer = Timer(const Duration(milliseconds: 450), step);
   }
 
   void _handleMainWindowCommand() {
@@ -734,6 +769,7 @@ class _HomeScreenState extends State<HomeScreen>
     setState(() {
       _currentIndex = downloadingIndex;
       _currentPageId = _pageDownloading;
+      _visitedPageIds.add(_pageDownloading);
     });
   }
 
@@ -874,6 +910,7 @@ class _HomeScreenState extends State<HomeScreen>
         _currentPageId = navItems[_currentIndex].id;
       }
     }
+    _visitedPageIds.add(_currentPageId);
 
     final shellCornerRadius = windowEffect.usesCustomWindowClip &&
             windowEffect.roundedCornersEnabled &&
@@ -945,11 +982,15 @@ class _HomeScreenState extends State<HomeScreen>
     const contentBorderRadius = BorderRadius.only(
       topLeft: Radius.circular(8),
     );
-    final pageContent = PageTransition(
-      pageKey: _currentPageId,
-      duration: const Duration(milliseconds: 180),
-      curve: Curves.easeOutCubic,
-      child: _buildPageContent(kernelManagerIsRunning, navItems),
+    final pageTransitionStyle = AppPageTransitionStyle.fromStorageValue(
+      context.select<ClientConfigService, String>(
+        (config) => config.getPageTransitionStyle(),
+      ),
+    );
+    final pageContent = _buildPageContent(
+      kernelManagerIsRunning,
+      navItems,
+      pageTransitionStyle,
     );
 
     if (!useBackdrop) {
@@ -964,7 +1005,7 @@ class _HomeScreenState extends State<HomeScreen>
     }
 
     // 优化：移除内容区独立的 BackdropFilter，由外层 shell 统一处理模糊
-    // 双层 BackdropFilter 是 GPU 卡顿的主要原因
+    // 保持 Clip.antiAlias 让左上 8px 圆角在 Mica/Acrylic 上平滑无锯齿且不引入 saveLayer
     final contentContainer = Container(
       decoration: BoxDecoration(
         color: contentColor,
@@ -1123,7 +1164,10 @@ class _HomeScreenState extends State<HomeScreen>
   }
 
   Widget _buildPageContent(
-      bool kernelManagerIsRunning, List<NavigationItem> navItems) {
+    bool kernelManagerIsRunning,
+    List<NavigationItem> navItems,
+    AppPageTransitionStyle pageTransitionStyle,
+  ) {
     final isKernelRunning = kernelManagerIsRunning;
 
     // Safety clamp: navItems may have changed since _currentIndex was set
@@ -1226,20 +1270,21 @@ class _HomeScreenState extends State<HomeScreen>
           'pageIds': pageItems.map((item) => item.id).toList(),
         },
       );
-      return RepaintBoundary(
-        child: IndexedStack(
-          index: safeStackIndex,
-          children: [
-            for (var index = 0; index < pageItems.length; index++)
-              TickerMode(
-                enabled: index == safeStackIndex,
-                child: KeyedSubtree(
-                  key: ValueKey(pageItems[index].id),
-                  child: pageItems[index].body,
-                ),
-              ),
-          ],
-        ),
+      return AnimatedIndexedStack(
+        index: safeStackIndex,
+        duration: WinUiEntranceMotion.duration,
+        curve: WinUiEntranceMotion.curve,
+        style: pageTransitionStyle,
+        children: [
+          for (var index = 0; index < pageItems.length; index++)
+            KeyedSubtree(
+              key: ValueKey(pageItems[index].id),
+              child: (index == safeStackIndex ||
+                      _visitedPageIds.contains(pageItems[index].id))
+                  ? RepaintBoundary(child: pageItems[index].body)
+                  : const SizedBox.shrink(),
+            ),
+        ],
       );
     }
 
@@ -1666,22 +1711,31 @@ class _HomeScreenState extends State<HomeScreen>
         isSelected: isSelected,
         collapseProgress: progress,
         onTap: () {
-          AppLoggerService().info('App', 'Navigated to: ${item.title}');
-          _diag.mark(
-            'home.nav.tap',
-            pluginId: item.plugin?.id,
-            data: <String, Object?>{
-              'fromIndex': _currentIndex,
-              'fromPageId': _currentPageId,
-              'toIndex': index,
-              'toPageId': item.id,
-              'title': item.title,
-              'isPlugin': item.plugin != null,
-            },
-          );
+          if (_currentIndex == index && _currentPageId == item.id) {
+            return;
+          }
+          final fromIndex = _currentIndex;
+          final fromPageId = _currentPageId;
           setState(() {
             _currentIndex = index;
             _currentPageId = item.id;
+            _visitedPageIds.add(item.id);
+          });
+          // 将导航日志与诊断埋点延后到首帧布局/合成之后，确保切换点击首帧零额外开销
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            AppLoggerService().info('App', 'Navigated to: ${item.title}');
+            _diag.mark(
+              'home.nav.tap',
+              pluginId: item.plugin?.id,
+              data: <String, Object?>{
+                'fromIndex': fromIndex,
+                'fromPageId': fromPageId,
+                'toIndex': index,
+                'toPageId': item.id,
+                'title': item.title,
+                'isPlugin': item.plugin != null,
+              },
+            );
           });
         },
       ),
@@ -1977,14 +2031,14 @@ class _NavItemState extends State<_NavItem> with TickerProviderStateMixin {
 
   void _onEnter(PointerEvent _) {
     if (!_isHovered) {
-      setState(() => _isHovered = true);
+      _isHovered = true;
       _hoverController.forward();
     }
   }
 
   void _onExit(PointerEvent _) {
     if (_isHovered) {
-      setState(() => _isHovered = false);
+      _isHovered = false;
       _hoverController.reverse();
     }
   }
@@ -2074,22 +2128,20 @@ class _NavItemState extends State<_NavItem> with TickerProviderStateMixin {
       ),
       child: Stack(
         children: [
-          Positioned(
-            left: compactIndicatorLeft,
-            top: (36 - (16 * selectValue).clamp(0.0, 16.0)) / 2,
-            child: Opacity(
-              opacity: selectValue,
+          if (selectValue > 0.005)
+            Positioned(
+              left: compactIndicatorLeft,
+              top: (36 - (16 * selectValue).clamp(0.0, 16.0)) / 2,
               child: Container(
                 width: 3,
                 height: (16 * selectValue).clamp(0.0, 16.0),
                 margin: EdgeInsets.only(right: indicatorRightMargin),
                 decoration: BoxDecoration(
-                  color: pillColor,
+                  color: pillColor.withValues(alpha: selectValue.clamp(0.0, 1.0)),
                   borderRadius: BorderRadius.circular(2),
                 ),
               ),
             ),
-          ),
           LayoutBuilder(
             builder: (context, constraints) {
               final availableWidth =
@@ -2107,6 +2159,33 @@ class _NavItemState extends State<_NavItem> with TickerProviderStateMixin {
               final textWidth = (widthAfterIcon - resolvedIconTextGap)
                   .clamp(0.0, double.infinity);
               final showText = textOpacity > 0.01 && textWidth > 1;
+              final isFullyExpanded = collapseProgress <= 0.001;
+
+              Widget labelChild = Text(
+                widget.title,
+                overflow: TextOverflow.ellipsis,
+                softWrap: false,
+                style: TextStyle(
+                  color: isFullyExpanded
+                      ? textColor
+                      : textColor.withValues(
+                          alpha: (textColor.a * (showText ? textOpacity : 0))
+                              .clamp(0.0, 1.0),
+                        ),
+                  fontWeight:
+                      widget.isSelected ? FontWeight.w600 : FontWeight.w400,
+                  fontSize: 13,
+                ),
+              );
+
+              if (!isFullyExpanded) {
+                labelChild = ClipRect(
+                  child: Transform.translate(
+                    offset: Offset(-8 * collapseProgress, 0),
+                    child: labelChild,
+                  ),
+                );
+              }
 
               return Row(
                 children: [
@@ -2122,29 +2201,11 @@ class _NavItemState extends State<_NavItem> with TickerProviderStateMixin {
                     ),
                   ),
                   SizedBox(width: resolvedIconTextGap),
-                  SizedBox(
-                    width: textWidth,
-                    child: ClipRect(
-                      child: Transform.translate(
-                        offset: Offset(-8 * collapseProgress, 0),
-                        child: Opacity(
-                          opacity: showText ? textOpacity : 0,
-                          child: Text(
-                            widget.title,
-                            overflow: TextOverflow.ellipsis,
-                            softWrap: false,
-                            style: TextStyle(
-                              color: textColor,
-                              fontWeight: widget.isSelected
-                                  ? FontWeight.w600
-                                  : FontWeight.w400,
-                              fontSize: 13,
-                            ),
-                          ),
-                        ),
-                      ),
+                  if (showText)
+                    SizedBox(
+                      width: textWidth,
+                      child: labelChild,
                     ),
-                  ),
                 ],
               );
             },

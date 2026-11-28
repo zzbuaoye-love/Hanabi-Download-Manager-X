@@ -35,6 +35,8 @@ class RegisteredSetting {
 class SettingsSearchRegistry {
   static final Map<String, GlobalKey> keys = {};
   static final Map<String, RegisteredSetting> items = {};
+  static final ValueNotifier<int> version = ValueNotifier<int>(0);
+  static bool _notifyScheduled = false;
 
   static GlobalKey getKey(String id) {
     return keys.putIfAbsent(id, () => GlobalKey());
@@ -47,13 +49,29 @@ class SettingsSearchRegistry {
     String subtitle = '',
     required int tabIndex,
   }) {
+    final resolvedTarget = targetId ?? id;
+    final previous = items[id];
+    final changed = previous == null ||
+        previous.title != title ||
+        previous.subtitle != subtitle ||
+        previous.tabIndex != tabIndex ||
+        previous.targetId != resolvedTarget;
+
     items[id] = RegisteredSetting(
       id: id,
-      targetId: targetId ?? id,
+      targetId: resolvedTarget,
       title: title,
       subtitle: subtitle,
       tabIndex: tabIndex,
     );
+
+    if (changed && !_notifyScheduled) {
+      _notifyScheduled = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _notifyScheduled = false;
+        version.value++;
+      });
+    }
   }
 
   static List<RegisteredSetting> getAllSettings() {

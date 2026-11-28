@@ -7,6 +7,7 @@
 #include "crash_reporter.h"
 #include "flutter_window.h"
 #include "single_instance_manager.h"
+#include "native_messaging/registration.h"
 #include "utils.h"
 
 namespace {
@@ -104,6 +105,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     }
   }
   single_instance::SetMutexHandle(hMutex);
+  RegisterHanabiBrowserHost();
 
   ::AttachConsole(ATTACH_PARENT_PROCESS);
   ::SetConsoleCtrlHandler(ConsoleControlHandler, TRUE);

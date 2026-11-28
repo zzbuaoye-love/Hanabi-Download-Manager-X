@@ -253,6 +253,33 @@ void main() {
     expect(bridge.requests.single.mode, WindowsWindowEffectMode.micaMain);
     expect(service.nativeMaterialReady, isFalse);
   });
+
+  test('user-initiated effect switches force native backdrop and surface refresh',
+      () async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'window_effect_enabled': true,
+      'window_effect_mode': WindowEffectService.modeMicaMain,
+    });
+    final bridge = _FakeWindowEffectBridge();
+    final service = WindowEffectService(bridge: bridge);
+    await service.initialize();
+    await service.applyWindowEffect(force: true);
+
+    await service.setEffectMode(WindowEffectService.modeAcrylic);
+    expect(bridge.requests.last.mode, WindowsWindowEffectMode.acrylic);
+    expect(bridge.requests.last.force, isTrue);
+    expect(service.nativeMaterialReady, isTrue);
+
+    await service.setEffectEnabled(false);
+    expect(bridge.requests.last.mode, WindowsWindowEffectMode.none);
+    expect(bridge.requests.last.force, isTrue);
+    expect(service.nativeMaterialReady, isFalse);
+
+    await service.setEffectEnabled(true);
+    expect(bridge.requests.last.mode, WindowsWindowEffectMode.acrylic);
+    expect(bridge.requests.last.force, isTrue);
+    expect(service.nativeMaterialReady, isTrue);
+  });
 }
 
 Map<Object?, Object?> _nativeWindowState({

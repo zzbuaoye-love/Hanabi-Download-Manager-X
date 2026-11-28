@@ -1,7 +1,5 @@
 import 'dart:async';
-import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 import 'package:provider/provider.dart';
 import 'app_power_mode_service.dart';
 import 'client_config_service.dart';
@@ -106,23 +104,11 @@ class DownloadListenerService {
 
     try {
       final config = Provider.of<ClientConfigService>(context, listen: false);
-      final baseUrl = config.getBrowserExtensionBaseUrl();
-      final response = await http
-          .get(
-            Uri.parse('$baseUrl/download/pending-popup'),
-          )
-          .timeout(const Duration(seconds: 2));
-
-      if (response.statusCode == 200) {
-        final result = jsonDecode(response.body);
-        final success = result['success'] == true;
-        if (success && result['data'] != null) {
-          final downloadData = result['data'] as Map<String, dynamic>;
-          _logger
-              .info('New download from browser: ${downloadData['filename']}');
-          foundNewDownload = true;
-          await _handleDownloadRequest(downloadData);
-        }
+      final downloadData =
+          NsfxHttpServer.takePendingDownload(config.getBrowserExtensionPort());
+      if (downloadData != null) {
+        foundNewDownload = true;
+        await _handleDownloadRequest(downloadData);
       }
     } catch (e) {
       // 静默处理错误，避免日志刷屏

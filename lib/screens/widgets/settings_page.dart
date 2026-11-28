@@ -1,3 +1,4 @@
+import '../../services/kernel/next/server/http_server.dart';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/gestures.dart';
 import 'dart:async';
@@ -31,6 +32,7 @@ import '../../utils/constants.dart';
 import '../../utils/fluent_icons.dart' as custom_icons;
 import '../../l10n/app_localizations.dart';
 import 'appearance_settings_page.dart';
+import 'browser_extension_monitor_panel.dart';
 import 'developer_settings_page.dart';
 import 'update_page.dart';
 import '../../widgets/animated_notifications.dart';
@@ -126,12 +128,12 @@ class _SettingsPageState extends State<SettingsPage> {
 
   // Tab state
   int _currentTabIndex = 0;
+  bool _reverseTabTransition = false;
   final ScrollController _tabScrollController =
       createSmoothScrollController(config: SmoothScrollConfig.fast);
 
   // Search state
   final TextEditingController _searchController = TextEditingController();
-  int _lastSearchRegistryCount = 0;
 
   // Download configuration state
   int _threads = 8;
@@ -844,6 +846,8 @@ class _SettingsPageState extends State<SettingsPage> {
       final healthRequest = await client
           .getUrl(Uri.parse('http://127.0.0.1:$port/health'))
           .timeout(const Duration(seconds: 2));
+      healthRequest.followRedirects = false;
+      NsfxHttpServer.desktopHeaders(port).forEach(healthRequest.headers.set);
       final healthResponse = await healthRequest.close().timeout(
             const Duration(seconds: 2),
           );
@@ -867,6 +871,9 @@ class _SettingsPageState extends State<SettingsPage> {
         final statsRequest = await client
             .getUrl(Uri.parse('http://127.0.0.1:$statsPort/stats/online'))
             .timeout(const Duration(seconds: 2));
+        statsRequest.followRedirects = false;
+        NsfxHttpServer.desktopHeaders(statsPort)
+            .forEach(statsRequest.headers.set);
         final statsResponse = await statsRequest.close().timeout(
               const Duration(seconds: 2),
             );
@@ -2107,7 +2114,6 @@ class _SettingsPageState extends State<SettingsPage> {
     final t = AppLocalizations.of(context)!;
 
     final tabItems = _settingsTabItems(t, isDeveloperMode);
-    _refreshSearchSuggestionsAfterFrame();
 
     return ScaffoldPage(
       header: SettingsPageHeader(
@@ -2117,38 +2123,42 @@ class _SettingsPageState extends State<SettingsPage> {
           padding: const EdgeInsets.only(right: 20.0),
           child: SizedBox(
             width: 260,
-            child: AutoSuggestBox<RegisteredSetting>(
-              controller: _searchController,
-              items: SettingsSearchRegistry.getAllSettings().map((item) {
-                return AutoSuggestBoxItem<RegisteredSetting>(
-                  value: item,
-                  label: item.title,
-                );
-              }).toList(),
-              onSelected: (item) {
-                if (item.value != null) {
-                  _selectTab(item.value!.tabIndex);
-                  Future.delayed(const Duration(milliseconds: 100), () {
-                    final key =
-                        SettingsSearchRegistry.getKey(item.value!.targetId);
-                    if (key.currentContext != null) {
-                      Scrollable.ensureVisible(
-                        key.currentContext!,
-                        duration: const Duration(milliseconds: 300),
-                        curve: Curves.easeInOut,
-                      );
+            // 仅局部重建搜索建议框，彻底避免切换设置子标签第 2 帧触发整页 SettingsPage.setState
+            child: ValueListenableBuilder<int>(
+              valueListenable: SettingsSearchRegistry.version,
+              builder: (context, _, __) {
+                return AutoSuggestBox<RegisteredSetting>(
+                  controller: _searchController,
+                  items: SettingsSearchRegistry.getAllSettings().map((item) {
+                    return AutoSuggestBoxItem<RegisteredSetting>(
+                      value: item,
+                      label: item.title,
+                    );
+                  }).toList(),
+                  onSelected: (item) {
+                    if (item.value != null) {
+                      _selectTab(item.value!.tabIndex);
+                      Future.delayed(const Duration(milliseconds: 100), () {
+                        final key =
+                            SettingsSearchRegistry.getKey(item.value!.targetId);
+                        if (key.currentContext != null) {
+                          Scrollable.ensureVisible(
+                            key.currentContext!,
+                            duration: const Duration(milliseconds: 300),
+                            curve: Curves.easeInOut,
+                          );
+                        }
+                      });
                     }
-                  });
-                  // Optionally clear the text after navigation
-                  // _searchController.clear();
-                }
+                  },
+                  placeholder: t.settingsSearchPlaceholder,
+                  trailingIcon: const Padding(
+                    padding: EdgeInsets.only(right: 8.0),
+                    child: Icon(FluentIcons.search),
+                  ),
+                  clearButtonEnabled: true,
+                );
               },
-              placeholder: t.settingsSearchPlaceholder,
-              trailingIcon: const Padding(
-                padding: EdgeInsets.only(right: 8.0),
-                child: Icon(FluentIcons.search),
-              ),
-              clearButtonEnabled: true,
             ),
           ),
         ),
@@ -2175,21 +2185,10 @@ class _SettingsPageState extends State<SettingsPage> {
                   ),
                   const SizedBox(width: 22),
                   Expanded(
-                    child: ScrollEdgeFade(
-                      child: SmoothSingleChildScrollView(
-                        config: SmoothScrollConfig.fast,
-                        padding: const EdgeInsets.only(bottom: 4),
-                        child: Align(
-                          alignment: Alignment.topLeft,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 920),
-                            child: _buildAnimatedSettingsContent(
-                              context,
-                              isDeveloperMode,
-                            ),
-                          ),
-                        ),
-                      ),
+                    child: _buildAnimatedSettingsContent(
+                      context,
+                      isDeveloperMode,
+                      isHorizontalNav: false,
                     ),
                   ),
                 ],
@@ -2197,24 +2196,26 @@ class _SettingsPageState extends State<SettingsPage> {
             );
           }
 
-          return ScrollEdgeFade(
-            child: SmoothSingleChildScrollView(
-              config: SmoothScrollConfig.fast,
-              padding: const EdgeInsets.fromLTRB(20, 6, 20, 0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _buildCompactNavigation(
-                    context,
-                    tabItems,
-                    fontFamily: fontStack.primaryFamily,
-                    fontFamilyFallback: fontStack.fallbackFamilies,
-                  ),
-                  const SizedBox(height: 16),
-                  _buildAnimatedSettingsContent(context, isDeveloperMode),
-                ],
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 6, 20, 12),
+                child: _buildCompactNavigation(
+                  context,
+                  tabItems,
+                  fontFamily: fontStack.primaryFamily,
+                  fontFamilyFallback: fontStack.fallbackFamilies,
+                ),
               ),
-            ),
+              Expanded(
+                child: _buildAnimatedSettingsContent(
+                  context,
+                  isDeveloperMode,
+                  isHorizontalNav: true,
+                ),
+              ),
+            ],
           );
         },
       ),
@@ -2286,46 +2287,40 @@ class _SettingsPageState extends State<SettingsPage> {
     ];
   }
 
-  void _refreshSearchSuggestionsAfterFrame() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final nextCount = SettingsSearchRegistry.getAllSettings().length;
-      if (nextCount == _lastSearchRegistryCount) return;
-      setState(() {
-        _lastSearchRegistryCount = nextCount;
-      });
-    });
-  }
-
   Widget _buildAnimatedSettingsContent(
     BuildContext context,
-    bool isDeveloperMode,
-  ) {
+    bool isDeveloperMode, {
+    required bool isHorizontalNav,
+  }) {
+    final transitionStyle = AppPageTransitionStyle.fromStorageValue(
+      context.select<ClientConfigService, String>(
+        (config) => config.getPageTransitionStyle(),
+      ),
+    );
     return ClipRect(
-      child: AnimatedSwitcher(
-        duration: WinUiEntranceMotion.duration,
-        // 旧页直接淡出，不做位移，避免两页同时滑动打架
-        reverseDuration: const Duration(milliseconds: 120),
-        switchInCurve: Curves.linear,
-        switchOutCurve: Curves.easeIn,
-        transitionBuilder: _buildTabContentTransition,
-        layoutBuilder: (currentChild, previousChildren) {
-          return Stack(
-            alignment: AlignmentDirectional.topStart,
-            children: [
-              ...previousChildren,
-              if (currentChild != null) currentChild,
-            ],
-          );
-        },
-        // key 必须挂在 AnimatedSwitcher 的直接子节点上。
-        // 之前 key 挂在 SettingsTabScope 内部的 Column 上，外层 SettingsTabScope
-        // 没有 key，Widget.canUpdate 判定为"同一个 widget"，AnimatedSwitcher
-        // 就地替换内容 —— 切 tab 根本不会触发任何过渡。
+      child: WinUiEntranceMotion.buildSwitcher(
+        style: transitionStyle,
+        reverse: _reverseTabTransition,
         child: SettingsTabScope(
           key: ValueKey<int>(_currentTabIndex),
           tabIndex: _currentTabIndex,
-          child: _buildCurrentTabContent(context, isDeveloperMode),
+          child: ScrollEdgeFade(
+            child: SmoothSingleChildScrollView(
+              config: SmoothScrollConfig.fast,
+              padding: isHorizontalNav
+                  ? const EdgeInsets.fromLTRB(20, 4, 20, 4)
+                  : const EdgeInsets.only(bottom: 4),
+              child: Align(
+                alignment: Alignment.topLeft,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: isHorizontalNav ? double.infinity : 920,
+                  ),
+                  child: _buildCurrentTabContent(context, isDeveloperMode),
+                ),
+              ),
+            ),
+          ),
         ),
       ),
     );
@@ -2359,99 +2354,96 @@ class _SettingsPageState extends State<SettingsPage> {
     final selected = _currentTabIndex == item.index;
     final pillColor = isDark ? AppTheme.accentLight : AppTheme.accentPrimary;
 
-    return Tooltip(
-      message: item.description,
-      useMousePosition: false,
-      style: const TooltipThemeData(
-        waitDuration: Duration(milliseconds: 600),
-      ),
-      child: HoverButton(
-        onPressed: () => _selectTab(item.index),
-        cursor: SystemMouseCursors.click,
-        builder: (context, states) {
-          return TweenAnimationBuilder<double>(
-            tween: Tween<double>(end: selected ? 1 : 0),
-            duration: const Duration(milliseconds: 180),
-            curve: Curves.easeOutCubic,
-            builder: (context, selectedValue, child) {
-              final hoverValue = states.isHovered ? 1.0 : 0.0;
-              final background = AppTheme.shellNavItemBackground(
-                hoverValue: hoverValue,
-                selectedValue: selectedValue,
-              );
-              final iconColor = Color.lerp(
-                AppTheme.textSecondary,
-                pillColor,
-                selectedValue,
-              )!;
-              final textColor = Color.lerp(
-                AppTheme.textSecondary,
-                AppTheme.textPrimary,
-                (selectedValue + hoverValue * (1 - selectedValue))
-                    .clamp(0.0, 1.0),
-              )!;
+    return RepaintBoundary(
+      child: Tooltip(
+        message: item.description,
+        useMousePosition: false,
+        style: const TooltipThemeData(
+          waitDuration: Duration(milliseconds: 600),
+        ),
+        child: HoverButton(
+          onPressed: () => _selectTab(item.index),
+          cursor: SystemMouseCursors.click,
+          builder: (context, states) {
+            return TweenAnimationBuilder<double>(
+              tween: Tween<double>(end: selected ? 1 : 0),
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              builder: (context, selectedValue, child) {
+                final hoverValue = states.isHovered ? 1.0 : 0.0;
+                final background = AppTheme.shellNavItemBackground(
+                  hoverValue: hoverValue,
+                  selectedValue: selectedValue,
+                );
+                final iconColor = Color.lerp(
+                  AppTheme.textSecondary,
+                  pillColor,
+                  selectedValue,
+                )!;
+                final textColor = Color.lerp(
+                  AppTheme.textSecondary,
+                  AppTheme.textPrimary,
+                  (selectedValue + hoverValue * (1 - selectedValue))
+                      .clamp(0.0, 1.0),
+                )!;
 
-              return Container(
-                height: 36,
-                decoration: BoxDecoration(
-                  color: background,
-                  borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-                ),
-                child: Stack(
-                  // Stack 默认 topStart + 松约束会让图标/文字缩到自身高度并顶到
-                  // 顶部，而指示器是按 36px 居中定位的，两者会差约 9px。
-                  // expand 让内容撑满整高，由 Row 的默认交叉轴居中对齐。
-                  fit: StackFit.expand,
-                  children: [
-                    // WinUI 3 选中指示器（pill）
-                    Positioned(
-                      left: 0,
-                      top: (36 - 16 * selectedValue) / 2,
-                      child: Opacity(
-                        opacity: selectedValue,
-                        child: Container(
-                          width: 3,
-                          height: 16 * selectedValue,
-                          decoration: BoxDecoration(
-                            color: pillColor,
-                            borderRadius: BorderRadius.circular(2),
-                          ),
-                        ),
-                      ),
-                    ),
-                    Padding(
-                      // 16 + 图标 16 + 间距 12 = 44，使标题与页头 "设置" 文本左缘一致
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      child: Row(
-                        children: [
-                          Icon(item.icon, size: 16, color: iconColor),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Text(
-                              item.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: FluentTheme.of(context)
-                                  .typography
-                                  .body
-                                  ?.copyWith(
-                                    color: textColor,
-                                    fontWeight: selected
-                                        ? FontWeight.w600
-                                        : FontWeight.w400,
-                                    fontSize: 13,
-                                  ),
+                return Container(
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: background,
+                    borderRadius: BorderRadius.circular(AppTheme.radiusSm),
+                  ),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (selectedValue > 0.005)
+                        Positioned(
+                          left: 0,
+                          top: (36 - 16 * selectedValue) / 2,
+                          child: Container(
+                            width: 3,
+                            height: 16 * selectedValue,
+                            decoration: BoxDecoration(
+                              color: pillColor.withValues(
+                                alpha: selectedValue.clamp(0.0, 1.0),
+                              ),
+                              borderRadius: BorderRadius.circular(2),
                             ),
                           ),
-                        ],
+                        ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: Row(
+                          children: [
+                            Icon(item.icon, size: 16, color: iconColor),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Text(
+                                item.title,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: FluentTheme.of(context)
+                                    .typography
+                                    .body
+                                    ?.copyWith(
+                                      color: textColor,
+                                      fontWeight: selected
+                                          ? FontWeight.w600
+                                          : FontWeight.w400,
+                                      fontSize: 13,
+                                    ),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                  ],
-                ),
-              );
-            },
-          );
-        },
+                    ],
+                  ),
+                );
+              },
+            );
+          },
+        ),
       ),
     );
   }
@@ -2574,7 +2566,10 @@ class _SettingsPageState extends State<SettingsPage> {
       return;
     }
 
-    setState(() => _currentTabIndex = index);
+    setState(() {
+      _reverseTabTransition = index < _currentTabIndex;
+      _currentTabIndex = index;
+    });
   }
 
   Widget _buildCurrentTabContent(BuildContext context, bool isDeveloperMode) {
@@ -2593,22 +2588,6 @@ class _SettingsPageState extends State<SettingsPage> {
         const SizedBox(height: 40),
       ],
     );
-  }
-
-  /// Windows 11 NavigationView 同款：新页面从下方 28px 上移 + 淡入；
-  /// 旧页面只淡出，不参与位移。
-  Widget _buildTabContentTransition(
-    Widget child,
-    Animation<double> animation,
-  ) {
-    final childKey = child.key;
-    final isIncoming =
-        childKey is ValueKey<int> && childKey.value == _currentTabIndex;
-
-    if (!isIncoming) {
-      return FadeTransition(opacity: animation, child: child);
-    }
-    return WinUiEntranceMotion.build(animation, child);
   }
 
   Widget _buildTabButton(
@@ -4572,18 +4551,83 @@ class _SettingsPageState extends State<SettingsPage> {
               : extensionNames.isEmpty
                   ? t.settingsStatusNoBrowserExtensions
                   : extensionNames,
-          trailing: _buildStatusText(
-            label: _browserBridgeOnline
-                ? t.settingsStatusConnectedCount(extensionCount)
-                : t.settingsKernelOffline,
-            color: !_browserBridgeOnline
-                ? AppTheme.statusError
-                : extensionCount > 0
-                    ? AppTheme.statusSuccess
-                    : AppTheme.textSecondary,
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              _buildStatusText(
+                label: _browserBridgeOnline
+                    ? t.settingsStatusConnectedCount(extensionCount)
+                    : t.settingsKernelOffline,
+                color: !_browserBridgeOnline
+                    ? AppTheme.statusError
+                    : extensionCount > 0
+                        ? AppTheme.statusSuccess
+                        : AppTheme.textSecondary,
+              ),
+              const SizedBox(width: 10),
+              Button(
+                onPressed: () => _showBrowserExtensionMonitorDialog(context),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(custom_icons.FluentIcons.speed_high, size: 13),
+                    const SizedBox(width: 6),
+                    Text(
+                      Localizations.maybeLocaleOf(context)
+                                  ?.languageCode
+                                  .toLowerCase()
+                                  .startsWith('zh') ??
+                              true
+                          ? '性能监视与日志'
+                          : 'Monitor & Logs',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
         ),
       ],
+    );
+  }
+
+  void _showBrowserExtensionMonitorDialog(BuildContext context) {
+    final isZh = Localizations.maybeLocaleOf(context)
+            ?.languageCode
+            .toLowerCase()
+            .startsWith('zh') ??
+        true;
+    showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dialogContext) => ContentDialog(
+        constraints: const BoxConstraints(maxWidth: 920, maxHeight: 720),
+        title: Row(
+          children: [
+            Icon(
+              custom_icons.FluentIcons.globe,
+              size: 18,
+              color: AppTheme.accentPrimary,
+            ),
+            const SizedBox(width: 8),
+            Text(
+              isZh ? '浏览器插件性能监视与日志' : 'Browser Extension Monitor & Logs',
+            ),
+          ],
+        ),
+        content: const SizedBox(
+          width: 860,
+          height: 580,
+          child: BrowserExtensionMonitorPanel(),
+        ),
+        actions: [
+          Button(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: Text(isZh ? '关闭' : 'Close'),
+          ),
+        ],
+      ),
     );
   }
 

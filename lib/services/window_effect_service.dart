@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../platform/windows/window_effect_bridge.dart';
+import 'app_logger_service.dart';
 import 'client_config_service.dart';
 
 @immutable
@@ -291,6 +292,15 @@ class WindowEffectService extends ChangeNotifier {
     // finished its one-time size and title-bar setup.
     await _setNativeDragSuspend();
     _isInitialized = true;
+    AppLoggerService().info(
+      'WindowEffect',
+      'init build=${_capabilities?.windowsBuild ?? 0} '
+          'win11=$isWindows11 backdrop=$supportsSystemBackdrop '
+          'comp=${_capabilities?.compositionEnabled ?? false} '
+          'transparency=$systemTransparencyEnabled '
+          'highContrast=$systemHighContrast '
+          'enabled=$_effectEnabled mode=$_effectMode',
+    );
     notifyListeners();
   }
 
@@ -310,7 +320,7 @@ class WindowEffectService extends ChangeNotifier {
   Future<void> setEffectEnabled(bool enabled) async {
     if (_effectEnabled == enabled) return;
     _effectEnabled = enabled;
-    await applyWindowEffect();
+    await applyWindowEffect(force: true);
     await _saveSettings();
     notifyListeners();
   }
@@ -319,7 +329,7 @@ class WindowEffectService extends ChangeNotifier {
     final next = normalizeModeForWindowsBuild(mode, _windowsBuildNumber);
     if (_effectMode == next) return;
     _effectMode = next;
-    await applyWindowEffect();
+    await applyWindowEffect(force: true);
     await _saveSettings();
     notifyListeners();
   }
@@ -329,7 +339,7 @@ class WindowEffectService extends ChangeNotifier {
     final next = alpha.clamp(32, 200);
     if (_blurAlpha == next) return;
     _blurAlpha = next;
-    await applyWindowEffect();
+    await applyWindowEffect(force: true);
     await _saveSettings();
     notifyListeners();
   }
@@ -345,7 +355,7 @@ class WindowEffectService extends ChangeNotifier {
   Future<void> setRoundedCornersEnabled(bool value) async {
     if (_roundedCornersEnabled == value) return;
     _roundedCornersEnabled = value;
-    await applyWindowEffect();
+    await applyWindowEffect(force: true);
     await _saveSettings();
     notifyListeners();
   }
@@ -354,7 +364,7 @@ class WindowEffectService extends ChangeNotifier {
     final next = brightness == Brightness.dark;
     if (_darkMode == next) return;
     _darkMode = next;
-    if (_isInitialized) await applyWindowEffect();
+    if (_isInitialized) await applyWindowEffect(force: true);
     notifyListeners();
   }
 
@@ -387,11 +397,41 @@ class WindowEffectService extends ChangeNotifier {
       );
       if (generation == _applyGeneration) {
         _lastApplyResult = result;
+        final currentCaps = _capabilities;
+        if (currentCaps != null &&
+            (currentCaps.transparencyEnabled != result.transparencyEnabled ||
+                (result.windowsBuild > 0 &&
+                    currentCaps.windowsBuild != result.windowsBuild))) {
+          final build = result.windowsBuild > 0
+              ? result.windowsBuild
+              : currentCaps.windowsBuild;
+          _capabilities = WindowsWindowCapabilities(
+            windowsBuild: build,
+            isWindows11: isWindows11Build(build),
+            supportsSystemBackdrop: supportsSystemBackdropForBuild(build),
+            compositionEnabled: currentCaps.compositionEnabled,
+            transparencyEnabled: result.transparencyEnabled,
+            highContrast: currentCaps.highContrast,
+          );
+        }
+        AppLoggerService().info(
+          'WindowEffect',
+          'apply mode=${result.requestedMode.nativeName} '
+              'applied=${result.appliedMode.nativeName} '
+              'hr=0x${result.hresult.toRadixString(16)} '
+              'build=${result.windowsBuild} '
+              'transparency=${result.transparencyEnabled} '
+              'ready=$nativeMaterialReady force=$force',
+        );
         if (force) notifyListeners();
       }
       return result;
     } catch (error) {
       debugPrint('Window backdrop apply failed: $error');
+      AppLoggerService().warning(
+        'WindowEffect',
+        'apply failed: $error',
+      );
       if (generation == _applyGeneration) {
         _lastApplyResult = null;
         if (force) notifyListeners();

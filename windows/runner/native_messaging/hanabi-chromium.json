@@ -1,0 +1,10 @@
+{
+  "name": "dev.zzbuaoye.hanabi",
+  "description": "Hanabi browser integration",
+  "path": "HanabiBrowserHost.exe",
+  "type": "stdio",
+  "allowed_origins": [
+    "chrome-extension://ooijebacimijhanfnfpdckklfgjhhmlc/",
+    "chrome-extension://nifalaonnaeobogcnhfoeaklpihcaeia/"
+  ]
+}

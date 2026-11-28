@@ -2308,6 +2308,15 @@ class AppLocalizationsZh extends AppLocalizations {
   String get popupDownloadTitle => '新建下载';
 
   @override
+  String get popupDownloadRequestDetails => '请求详情';
+
+  @override
+  String get popupDownloadRequestHeaders => '请求头数量';
+
+  @override
+  String get popupDownloadIncludedMetadata => '附带信息';
+
+  @override
   String get popupDownloadLinkLabel => '下载链接';
 
   @override
@@ -2373,10 +2382,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get settingsPopupNsfxTextModeTitle => '悬浮窗底部文案';
 
   @override
-  String get settingsPopupNsfxTextModeDefault => 'Default NSFX附带版本号';
+  String get settingsPopupNsfxTextModeDefault => '附带版本号';
 
   @override
-  String get settingsPopupNsfxTextModeOld => 'Old 老文案不带版本号';
+  String get settingsPopupNsfxTextModeOld => '不附带版本号';
 
   @override
   String get settingsPopupNsfxTextModeHidden => '不显示';

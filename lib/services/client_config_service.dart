@@ -56,6 +56,14 @@ class ClientConfigService extends ChangeNotifier {
   static const String popupNsfxTextModeOld = 'old';
   static const String popupNsfxTextModeHidden = 'hidden';
 
+  static const String pageTransitionDrillIn = 'drill_in';
+  static const String pageTransitionEntrance = 'entrance';
+  static const String pageTransitionSharedAxisScaled = 'shared_axis_scaled';
+  static const String pageTransitionSharedAxisHorizontal =
+      'shared_axis_horizontal';
+  static const String pageTransitionFadeThrough = 'fade_through';
+  static const String pageTransitionNone = 'none';
+
   final _logger = AppLoggerService();
   final _secureRandom = Random.secure();
 
@@ -235,6 +243,7 @@ class ClientConfigService extends ChangeNotifier {
     return {
       'version': AppConstants.version,
       'language': 'system', // system | en | zh | <plugin locale>
+      'page_transition_style': pageTransitionDrillIn,
       'theme': {
         'mode': 'system', // system | light | dark
         'classic_control_visuals': false,
@@ -420,6 +429,34 @@ class ClientConfigService extends ChangeNotifier {
     _uiConfig['popup_nsfx_text_mode'] = mode;
     notifyListeners();
     await _saveConfigFile(_uiConfigPath, _uiConfig);
+  }
+
+  // --- 页面切换动效风格 ---
+  static String normalizePageTransitionStyle(String? value) {
+    return switch (value?.trim().toLowerCase()) {
+      pageTransitionEntrance => pageTransitionEntrance,
+      pageTransitionSharedAxisScaled => pageTransitionSharedAxisScaled,
+      pageTransitionSharedAxisHorizontal => pageTransitionSharedAxisHorizontal,
+      pageTransitionFadeThrough => pageTransitionFadeThrough,
+      pageTransitionNone => pageTransitionNone,
+      _ => pageTransitionDrillIn,
+    };
+  }
+
+  String getPageTransitionStyle() {
+    final raw = _getFromConfig<String>(_uiConfig, 'page_transition_style',
+        defaultValue: pageTransitionDrillIn);
+    return normalizePageTransitionStyle(raw);
+  }
+
+  Future<void> setPageTransitionStyle(String style) async {
+    final normalized = normalizePageTransitionStyle(style);
+    await _setToConfig(
+      _uiConfig,
+      _uiConfigPath,
+      'page_transition_style',
+      normalized,
+    );
   }
 
   /// 保存内置高亮规则的启用状态

@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:fluent_ui/fluent_ui.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../../l10n/app_localizations.dart';
@@ -166,8 +167,18 @@ class _CompletedListState extends State<CompletedList> {
   List<CustomCategory> _customCategories = [];
   bool _showSearch = false;
   final _searchController = TextEditingController();
+  final _tabScrollController = ScrollController();
   String _searchQuery = '';
+  bool _selectionMode = false;
+  final Set<String> _selectedTaskIds = <String>{};
+  bool _batchActionRunning = false;
   AppLocalizations get t => AppLocalizations.of(context)!;
+  bool get _isZh =>
+      Localizations.maybeLocaleOf(context)
+          ?.languageCode
+          .toLowerCase()
+          .startsWith('zh') ??
+      true;
 
   @override
   void initState() {
@@ -178,6 +189,7 @@ class _CompletedListState extends State<CompletedList> {
   @override
   void dispose() {
     _searchController.dispose();
+    _tabScrollController.dispose();
     super.dispose();
   }
 
@@ -301,12 +313,23 @@ class _CompletedListState extends State<CompletedList> {
                 .toList();
           }
 
+          final visibleIds = currentTasks.map((task) => task.id).toSet();
+          final selectedTasks = currentTasks
+              .where((task) => _selectedTaskIds.contains(task.id))
+              .toList();
+
           return Column(
             children: [
               _buildHeader(context, completedTasks.length),
               _buildTabBar(context, tabs, tasksByCategory, customTasksByIndex,
-                  completedTasks.length),
-              _buildBatchActionsBar(context, currentTasks),
+                  completedTasks.length, currentTasks),
+              if (_selectionMode)
+                _buildBatchActionsBar(
+                  context,
+                  currentTasks,
+                  selectedTasks,
+                  visibleIds,
+                ),
               Expanded(
                 child: currentTasks.isEmpty
                     ? _buildNoResultsState(context)
@@ -324,12 +347,20 @@ class _CompletedListState extends State<CompletedList> {
                           config: SmoothScrollConfig.fast,
                           itemBuilder: (context, index) {
                             final task = currentTasks[index];
+                            final isSelected =
+                                _selectedTaskIds.contains(task.id);
                             return Padding(
                               padding: const EdgeInsets.only(bottom: 12),
                               child: RepaintBoundary(
                                 child: _CompletedTaskCard(
                                   key: ValueKey(task.id),
                                   task: task,
+                                  selectionMode: _selectionMode,
+                                  isSelected: isSelected,
+                                  onToggleSelect: () => _toggleTaskSelection(
+                                    task.id,
+                                    visibleIds,
+                                  ),
                                 ),
                               ),
                             );
@@ -439,6 +470,7 @@ class _CompletedListState extends State<CompletedList> {
     Map<FileCategory, List<DownloadTask>> tasksByCategory,
     Map<int, List<DownloadTask>> customTasksByIndex,
     int totalCount,
+    List<DownloadTask> currentTasks,
   ) {
     return Column(
       children: [
@@ -452,9 +484,8 @@ class _CompletedListState extends State<CompletedList> {
           child: Row(
             children: [
               Expanded(
-                child: SmoothSingleChildScrollView(
-                  config: SmoothScrollConfig.fast,
-                  scrollDirection: Axis.horizontal,
+                child: _HorizontalCategoryScroller(
+                  controller: _tabScrollController,
                   child: Row(
                     children: [
                       // 预定义分类
@@ -505,6 +536,16 @@ class _CompletedListState extends State<CompletedList> {
                 ),
               ),
               const SizedBox(width: 8),
+              // 批量管理图标按钮（与搜索、新建保持一致的纯图标样式）
+              FluentIconButton(
+                icon: CustomIcons.FluentIcons.list,
+                tooltip: _selectionMode
+                    ? (_isZh ? '退出批量管理' : 'Exit batch mode')
+                    : (_isZh ? '批量管理' : 'Batch manage'),
+                selected: _selectionMode,
+                onPressed: () => _toggleSelectionMode(currentTasks),
+              ),
+              const SizedBox(width: 4),
               // 搜索按钮
               FluentIconButton(
                 icon: CustomIcons.FluentIcons.searchIcon,
@@ -624,8 +665,163 @@ class _CompletedListState extends State<CompletedList> {
     );
   }
 
-  Widget _buildBatchActionsBar(BuildContext context, List<DownloadTask> tasks) {
+  void _toggleSelectionMode(List<DownloadTask> currentTasks) {
+    setState(() {
+      _selectionMode = !_selectionMode;
+      if (!_selectionMode) {
+        _selectedTaskIds.clear();
+      } else {
+        final visibleIds = currentTasks.map((task) => task.id).toSet();
+        _selectedTaskIds.removeWhere((id) => !visibleIds.contains(id));
+      }
+    });
+  }
+
+  void _toggleTaskSelection(String taskId, Set<String> visibleIds) {
+    setState(() {
+      _selectedTaskIds.removeWhere((id) => !visibleIds.contains(id));
+      if (_selectedTaskIds.contains(taskId)) {
+        _selectedTaskIds.remove(taskId);
+      } else {
+        _selectedTaskIds.add(taskId);
+      }
+    });
+  }
+
+  Future<void> _batchDeleteTasks(List<DownloadTask> tasks) async {
+    if (tasks.isEmpty) return;
+
+    final action = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => ContentDialog(
+        title: Row(
+          children: [
+            Icon(
+              CustomIcons.FluentIcons.delete,
+              size: 18,
+              color: AppTheme.statusError,
+            ),
+            const SizedBox(width: 8),
+            Text(_isZh ? '批量删除已完成任务' : 'Batch delete completed tasks'),
+          ],
+        ),
+        content: Text(
+          _isZh
+              ? '已选择 ${tasks.length} 个已完成任务。请选择仅移除下载记录，或连同磁盘上的本地文件一起删除。'
+              : '${tasks.length} completed task(s) selected. Choose whether to remove records only or also delete local files on disk.',
+        ),
+        actions: [
+          Button(
+            onPressed: () => Navigator.pop(dialogContext, 'cancel'),
+            child: Text(t.completedCancelButton),
+          ),
+          Button(
+            onPressed: () => Navigator.pop(dialogContext, 'records'),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(CustomIcons.FluentIcons.list, size: 12),
+                const SizedBox(width: 6),
+                Text(t.completedRemoveButton),
+              ],
+            ),
+          ),
+          FilledButton(
+            style: ButtonStyle(
+              backgroundColor: WidgetStateProperty.all(AppTheme.statusError),
+            ),
+            onPressed: () => Navigator.pop(dialogContext, 'files'),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(CustomIcons.FluentIcons.delete,
+                    size: 12, color: Colors.white),
+                const SizedBox(width: 6),
+                Text(
+                  _isZh
+                      ? '删除文件 (${tasks.length})'
+                      : 'Delete files (${tasks.length})',
+                  style: const TextStyle(color: Colors.white),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+
+    if ((action != 'records' && action != 'files') || !mounted) return;
+    final deleteFiles = action == 'files';
+    final service = context.read<IntegratedDownloadService>();
+
+    setState(() => _batchActionRunning = true);
+    int removed = 0;
+    int filesDeleted = 0;
+    int fileErrors = 0;
+
+    try {
+      for (final task in tasks) {
+        if (deleteFiles && task.filePath != null && task.filePath!.isNotEmpty) {
+          try {
+            final file = File(task.filePath!);
+            if (await file.exists()) {
+              await file.delete();
+              filesDeleted++;
+            }
+          } catch (_) {
+            fileErrors++;
+          }
+        }
+        try {
+          await service.removeTask(task.id);
+          removed++;
+          _selectedTaskIds.remove(task.id);
+        } catch (_) {}
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _batchActionRunning = false;
+          if (_selectedTaskIds.isEmpty) {
+            _selectionMode = false;
+          }
+        });
+        if (fileErrors > 0) {
+          NotificationManager.of(context)?.showWarning(
+            _isZh ? '批量删除部分完成' : 'Batch delete partially completed',
+            message: _isZh
+                ? '已移除 $removed 条记录，删除 $filesDeleted 个文件，$fileErrors 个文件删除失败'
+                : 'Removed $removed record(s), deleted $filesDeleted file(s), $fileErrors file error(s)',
+          );
+        } else {
+          NotificationManager.of(context)?.showSuccess(
+            _isZh ? '批量删除完成' : 'Batch delete completed',
+            message: deleteFiles
+                ? (_isZh
+                    ? '已移除 $removed 条记录并删除 $filesDeleted 个本地文件'
+                    : 'Removed $removed record(s) and deleted $filesDeleted file(s)')
+                : (_isZh
+                    ? '已移除 $removed 条下载记录'
+                    : 'Removed $removed download record(s)'),
+          );
+        }
+      }
+    }
+  }
+
+  Widget _buildBatchActionsBar(
+    BuildContext context,
+    List<DownloadTask> tasks,
+    List<DownloadTask> selectedTasks,
+    Set<String> visibleIds,
+  ) {
     if (tasks.isEmpty) return const SizedBox.shrink();
+
+    final targetTasks = selectedTasks;
+    final hasTargets = targetTasks.isNotEmpty && !_batchActionRunning;
+    final allSelected =
+        tasks.isNotEmpty && selectedTasks.length == tasks.length;
+    final someSelected = selectedTasks.isNotEmpty && !allSelected;
 
     return Container(
       margin: const EdgeInsets.fromLTRB(20, 8, 20, 0),
@@ -633,48 +829,134 @@ class _CompletedListState extends State<CompletedList> {
       decoration: BoxDecoration(
         color: AppTheme.surfaceCard,
         borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-        border: Border.all(color: AppTheme.borderDefault),
+        border: Border.all(
+          color: AppTheme.accentPrimary.withValues(alpha: 0.35),
+        ),
       ),
-      child: Row(
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        alignment: WrapAlignment.spaceBetween,
         children: [
-          Icon(
-            CustomIcons.FluentIcons.list,
-            size: 14,
-            color: AppTheme.textTertiary,
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Checkbox(
+                checked: allSelected ? true : (someSelected ? null : false),
+                onChanged: _batchActionRunning
+                    ? null
+                    : (_) {
+                        setState(() {
+                          if (allSelected) {
+                            _selectedTaskIds.clear();
+                          } else {
+                            _selectedTaskIds
+                              ..clear()
+                              ..addAll(visibleIds);
+                          }
+                        });
+                      },
+                content: Text(
+                  _isZh
+                      ? '已选 ${selectedTasks.length} / ${tasks.length}'
+                      : '${selectedTasks.length} / ${tasks.length} selected',
+                  style: TextStyle(
+                    color: AppTheme.textPrimary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Button(
+                onPressed: _batchActionRunning
+                    ? null
+                    : () {
+                        setState(() {
+                          for (final id in visibleIds) {
+                            if (_selectedTaskIds.contains(id)) {
+                              _selectedTaskIds.remove(id);
+                            } else {
+                              _selectedTaskIds.add(id);
+                            }
+                          }
+                        });
+                      },
+                child: Text(
+                  _isZh ? '反选' : 'Invert',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+            ],
           ),
-          const SizedBox(width: 8),
-          Text(
-            t.completedBatchActionsLabel(tasks.length),
-            style: TextStyle(
-              color: AppTheme.textSecondary,
-              fontSize: 12,
-            ),
-          ),
-          const Spacer(),
-          Button(
-            onPressed: () => _batchRenameTasks(tasks),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(CustomIcons.FluentIcons.getIcon('edit_20'), size: 12),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Button(
+                onPressed: hasTargets
+                    ? () => _batchRenameTasks(targetTasks)
+                    : null,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(CustomIcons.FluentIcons.getIcon('edit_20'), size: 12),
+                    const SizedBox(width: 6),
+                    Text(t.completedBatchRenameButton,
+                        style: const TextStyle(fontSize: 12)),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              Button(
+                onPressed:
+                    hasTargets ? () => _batchMoveTasks(targetTasks) : null,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(CustomIcons.FluentIcons.folder_open, size: 12),
+                    const SizedBox(width: 6),
+                    Text(t.completedBatchMoveButton,
+                        style: const TextStyle(fontSize: 12)),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              FilledButton(
+                style: ButtonStyle(
+                  backgroundColor: WidgetStateProperty.resolveWith((states) {
+                    if (states.isDisabled) {
+                      return AppTheme.statusError.withValues(alpha: 0.35);
+                    }
+                    return AppTheme.statusError;
+                  }),
+                ),
+                onPressed:
+                    hasTargets ? () => _batchDeleteTasks(targetTasks) : null,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(CustomIcons.FluentIcons.delete,
+                        size: 12, color: Colors.white),
+                    const SizedBox(width: 6),
+                    Text(
+                      _isZh ? '批量删除' : 'Delete',
+                      style: const TextStyle(fontSize: 12, color: Colors.white),
+                    ),
+                  ],
+                ),
+              ),
+              if (_selectionMode) ...[
                 const SizedBox(width: 6),
-                Text(t.completedBatchRenameButton,
-                    style: const TextStyle(fontSize: 12)),
+                FluentIconButton(
+                  icon: CustomIcons.FluentIcons.chrome_close,
+                  tooltip: _isZh ? '退出批量管理' : 'Exit batch mode',
+                  size: 28,
+                  iconSize: 12,
+                  onPressed: () => _toggleSelectionMode(tasks),
+                ),
               ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          Button(
-            onPressed: () => _batchMoveTasks(tasks),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(CustomIcons.FluentIcons.folder_open, size: 12),
-                const SizedBox(width: 6),
-                Text(t.completedBatchMoveButton,
-                    style: const TextStyle(fontSize: 12)),
-              ],
-            ),
+            ],
           ),
         ],
       ),
@@ -1006,8 +1288,17 @@ class _CompletedListState extends State<CompletedList> {
 
 class _CompletedTaskCard extends StatefulWidget {
   final DownloadTask task;
+  final bool selectionMode;
+  final bool isSelected;
+  final VoidCallback? onToggleSelect;
 
-  const _CompletedTaskCard({super.key, required this.task});
+  const _CompletedTaskCard({
+    super.key,
+    required this.task,
+    this.selectionMode = false,
+    this.isSelected = false,
+    this.onToggleSelect,
+  });
 
   @override
   State<_CompletedTaskCard> createState() => _CompletedTaskCardState();
@@ -1020,22 +1311,39 @@ class _CompletedTaskCardState extends State<_CompletedTaskCard> {
   @override
   Widget build(BuildContext context) {
     final downloadService = context.read<IntegratedDownloadService>();
+    final isSelected = widget.selectionMode && widget.isSelected;
 
     // 与下载任务卡片统一：WinUI 卡面令牌 + 中性描边，hover 仅做 subtle 填充变化
     return AnimatedCard(
       margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.all(16),
-      backgroundColor: AppTheme.surfaceCard,
-      hoverColor: AppTheme.surfaceCardHover,
-      borderColor: AppTheme.borderDefault,
-      hoverBorderColor: AppTheme.borderStrong,
+      backgroundColor: isSelected
+          ? AppTheme.accentPrimary.withValues(alpha: 0.08)
+          : AppTheme.surfaceCard,
+      hoverColor: isSelected
+          ? AppTheme.accentPrimary.withValues(alpha: 0.12)
+          : AppTheme.surfaceCardHover,
+      borderColor: isSelected
+          ? AppTheme.accentPrimary.withValues(alpha: 0.65)
+          : AppTheme.borderDefault,
+      hoverBorderColor: isSelected
+          ? AppTheme.accentPrimary
+          : AppTheme.borderStrong,
       borderRadius: AppTheme.radiusSm,
       enableScaleAnimation: false,
       enableGlowAnimation: false,
+      onTap: widget.selectionMode ? widget.onToggleSelect : null,
       child: Column(
         children: [
           Row(
             children: [
+              if (widget.selectionMode) ...[
+                Checkbox(
+                  checked: widget.isSelected,
+                  onChanged: (_) => widget.onToggleSelect?.call(),
+                ),
+                const SizedBox(width: 12),
+              ],
               _buildStatusIcon(),
               const SizedBox(width: 14),
               Expanded(child: _buildTaskInfo()),
@@ -1043,19 +1351,16 @@ class _CompletedTaskCardState extends State<_CompletedTaskCard> {
               _buildActions(downloadService),
             ],
           ),
-          AnimatedCrossFade(
-            firstChild: const SizedBox(width: double.infinity, height: 0),
-            secondChild: Padding(
-              padding: const EdgeInsets.only(top: 16),
-              child: _buildStatistics(),
-            ),
-            crossFadeState: _isExpanded
-                ? CrossFadeState.showSecond
-                : CrossFadeState.showFirst,
+          AnimatedSize(
             duration: AppTheme.motionNormal,
-            sizeCurve: AppTheme.motionStandard,
-            firstCurve: AppTheme.motionAccelerate,
-            secondCurve: AppTheme.motionStandard,
+            curve: AppTheme.motionStandard,
+            alignment: Alignment.topCenter,
+            child: _isExpanded
+                ? Padding(
+                    padding: const EdgeInsets.only(top: 16),
+                    child: _buildStatistics(),
+                  )
+                : const SizedBox(width: double.infinity, height: 0),
           ),
         ],
       ),
@@ -1159,8 +1464,11 @@ class _CompletedTaskCardState extends State<_CompletedTaskCard> {
   }
 
   Widget _buildTaskInfo() {
+    final tagsSig = context.select<ClientConfigService, String>(
+      (c) => c.getTaskTags(widget.task.id).join('\u0000'),
+    );
     final tags =
-        context.watch<ClientConfigService>().getTaskTags(widget.task.id);
+        tagsSig.isEmpty ? const <String>[] : tagsSig.split('\u0000');
     final url = widget.task.url.trim();
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1796,6 +2104,182 @@ class _CustomTabButtonState extends State<_CustomTabButton> {
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 桌面端友好横向分类滚动容器：
+/// - 鼠标滚轮上下滚动自动转为横向滚动；
+/// - 支持鼠标按住拖拽横向滚动；
+/// - 仅在左/右侧确实存在溢出内容时渲染柔和的边缘渐隐，避免硬切。
+class _HorizontalCategoryScroller extends StatefulWidget {
+  const _HorizontalCategoryScroller({
+    required this.controller,
+    required this.child,
+  });
+
+  final ScrollController controller;
+  final Widget child;
+
+  @override
+  State<_HorizontalCategoryScroller> createState() =>
+      _HorizontalCategoryScrollerState();
+}
+
+class _HorizontalCategoryScrollerState
+    extends State<_HorizontalCategoryScroller> {
+  final ValueNotifier<({double left, double right})> _edges =
+      ValueNotifier((left: 0.0, right: 0.0));
+
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_syncEdges);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncEdges());
+  }
+
+  @override
+  void didUpdateWidget(covariant _HorizontalCategoryScroller oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_syncEdges);
+      widget.controller.addListener(_syncEdges);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncEdges());
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_syncEdges);
+    _edges.dispose();
+    super.dispose();
+  }
+
+  void _syncEdges() {
+    if (!mounted || !widget.controller.hasClients) return;
+    final pos = widget.controller.position;
+    if (!pos.hasContentDimensions) return;
+    _updateEdgesFromMetrics(pos);
+  }
+
+  void _updateEdgesFromMetrics(ScrollMetrics metrics) {
+    if (metrics.axis != Axis.horizontal || !metrics.hasContentDimensions) {
+      return;
+    }
+    const extent = 24.0;
+    double ratio(double dist) {
+      final raw = (dist / extent).clamp(0.0, 1.0);
+      return (raw * 20).roundToDouble() / 20;
+    }
+
+    final next = (
+      left: ratio(metrics.pixels - metrics.minScrollExtent),
+      right: ratio(metrics.maxScrollExtent - metrics.pixels),
+    );
+    if (next != _edges.value) {
+      _edges.value = next;
+    }
+  }
+
+  void _handlePointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent || !widget.controller.hasClients) return;
+    final pos = widget.controller.position;
+    if (!pos.hasContentDimensions || pos.maxScrollExtent <= 0) return;
+
+    final delta = event.scrollDelta.dx != 0
+        ? event.scrollDelta.dx
+        : event.scrollDelta.dy;
+    if (delta == 0) return;
+
+    final target = (pos.pixels + delta).clamp(
+      pos.minScrollExtent,
+      pos.maxScrollExtent,
+    );
+    if ((target - pos.pixels).abs() < 0.5) return;
+
+    widget.controller.animateTo(
+      target,
+      duration: const Duration(milliseconds: 120),
+      curve: Curves.easeOutCubic,
+    );
+  }
+
+  Shader _buildEdgeShader(Rect bounds, ({double left, double right}) edges) {
+    const opaque = Color(0xFF000000);
+    const clear = Color(0x00000000);
+    final width = bounds.width;
+    final leftStop =
+        width <= 0 ? 0.0 : ((24.0 * edges.left) / width).clamp(0.0, 0.35);
+    final rightStop =
+        width <= 0 ? 0.0 : ((24.0 * edges.right) / width).clamp(0.0, 0.35);
+
+    if (leftStop <= 0 && rightStop <= 0) {
+      return const LinearGradient(colors: [opaque, opaque])
+          .createShader(bounds);
+    }
+
+    return LinearGradient(
+      begin: Alignment.centerLeft,
+      end: Alignment.centerRight,
+      colors: <Color>[
+        if (leftStop > 0) clear,
+        opaque,
+        opaque,
+        if (rightStop > 0) clear,
+      ],
+      stops: <double>[
+        if (leftStop > 0) 0.0,
+        leftStop,
+        1.0 - rightStop,
+        if (rightStop > 0) 1.0,
+      ],
+    ).createShader(bounds);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final behavior = ScrollConfiguration.of(context).copyWith(
+      scrollbars: false,
+      dragDevices: const <PointerDeviceKind>{
+        PointerDeviceKind.mouse,
+        PointerDeviceKind.touch,
+        PointerDeviceKind.trackpad,
+        PointerDeviceKind.stylus,
+      },
+    );
+
+    final scrollView = Listener(
+      onPointerSignal: _handlePointerSignal,
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (notification) {
+          if (notification.depth == 0) {
+            _updateEdgesFromMetrics(notification.metrics);
+          }
+          return false;
+        },
+        child: ScrollConfiguration(
+          behavior: behavior,
+          child: SingleChildScrollView(
+            controller: widget.controller,
+            scrollDirection: Axis.horizontal,
+            physics: const ClampingScrollPhysics(),
+            child: widget.child,
+          ),
+        ),
+      ),
+    );
+
+    return ValueListenableBuilder<({double left, double right})>(
+      valueListenable: _edges,
+      child: scrollView,
+      builder: (context, edges, child) {
+        return ConditionalShaderMask(
+          active: edges.left > 0 || edges.right > 0,
+          blendMode: BlendMode.dstIn,
+          shaderCallback: (bounds) => _buildEdgeShader(bounds, edges),
+          child: child,
+        );
+      },
     );
   }
 }

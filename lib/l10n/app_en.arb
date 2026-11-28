@@ -3729,6 +3729,21 @@
     "x-auto-source-zh": "新建下载",
     "x-auto-synced-at": "2026-04-17T16:57:46.639595"
   },
+  "popupDownloadRequestDetails": "Request details",
+  "@popupDownloadRequestDetails": {
+    "x-auto-source-zh": "请求详情",
+    "x-auto-synced-at": "2026-11-28T08:35:47.389197"
+  },
+  "popupDownloadRequestHeaders": "Request headers",
+  "@popupDownloadRequestHeaders": {
+    "x-auto-source-zh": "请求头数量",
+    "x-auto-synced-at": "2026-11-28T08:35:47.389197"
+  },
+  "popupDownloadIncludedMetadata": "Included metadata",
+  "@popupDownloadIncludedMetadata": {
+    "x-auto-source-zh": "附带信息",
+    "x-auto-synced-at": "2026-11-28T08:35:47.389197"
+  },
   "popupDownloadLinkLabel": "Download link",
   "@popupDownloadLinkLabel": {
     "x-auto-source-zh": "下载链接",
@@ -3837,15 +3852,15 @@
     "x-auto-source-zh": "悬浮窗底部文案",
     "x-auto-synced-at": "2026-07-19T13:24:48.315038"
   },
-  "settingsPopupNsfxTextModeDefault": "Default (With NSFX version)",
+  "settingsPopupNsfxTextModeDefault": "Comes with version number",
   "@settingsPopupNsfxTextModeDefault": {
-    "x-auto-source-zh": "Default NSFX附带版本号",
-    "x-auto-synced-at": "2026-07-19T13:24:48.315038"
+    "x-auto-source-zh": "附带版本号",
+    "x-auto-synced-at": "2026-11-28T08:35:47.389197"
   },
-  "settingsPopupNsfxTextModeOld": "Old (Without version)",
+  "settingsPopupNsfxTextModeOld": "No version number attached",
   "@settingsPopupNsfxTextModeOld": {
-    "x-auto-source-zh": "Old 老文案不带版本号",
-    "x-auto-synced-at": "2026-07-19T13:24:48.315038"
+    "x-auto-source-zh": "不附带版本号",
+    "x-auto-synced-at": "2026-11-28T08:35:47.389197"
   },
   "settingsPopupNsfxTextModeHidden": "Hidden",
   "@settingsPopupNsfxTextModeHidden": {

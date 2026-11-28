@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:ui';
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/services.dart';
@@ -37,8 +38,17 @@ class _DownloadListState extends State<DownloadList> {
   DownloadStatus? _filterStatus;
   String? _filterTag;
   String _sortOrder = 'newest'; // 'newest' 或 'oldest'
+  bool _selectionMode = false;
+  final Set<String> _selectedTaskIds = <String>{};
+  bool _batchActionRunning = false;
 
   AppLocalizations get t => AppLocalizations.of(context)!;
+  bool get _isZh =>
+      Localizations.maybeLocaleOf(context)
+          ?.languageCode
+          .toLowerCase()
+          .startsWith('zh') ??
+      true;
 
   @override
   void initState() {
@@ -158,10 +168,24 @@ class _DownloadListState extends State<DownloadList> {
             return _buildEmptyState(context);
           }
 
+          final visibleIds = activeTasks.map((task) => task.id).toSet();
+          final selectedTasks = activeTasks
+              .where((task) => _selectedTaskIds.contains(task.id))
+              .toList();
+
           return Column(
             children: [
-              // 顶部工具栏：搜索和筛选按钮
-              _buildToolbar(context),
+              // 顶部工具栏：搜索、筛选和批量管理按钮
+              _buildToolbar(context, activeTasks),
+              // 批量管理操作栏（进入多选模式后显示）
+              if (_selectionMode)
+                _buildBatchActionBar(
+                  context,
+                  downloadService,
+                  activeTasks,
+                  selectedTasks,
+                  visibleIds,
+                ),
               // 搜索和筛选栏（展开时显示）
               _buildSearchBar(context, downloadService),
               // 下载统计栏
@@ -203,6 +227,7 @@ class _DownloadListState extends State<DownloadList> {
                     config: SmoothScrollConfig.fast,
                     itemBuilder: (context, index) {
                       final taskId = activeTasks[index].id;
+                      final isSelected = _selectedTaskIds.contains(taskId);
                       return Padding(
                         padding: const EdgeInsets.only(bottom: 12),
                         // 使用 RepaintBoundary 隔离每个卡片的重绘
@@ -222,6 +247,12 @@ class _DownloadListState extends State<DownloadList> {
                               if (task == null) return const SizedBox.shrink();
                               return _DownloadTaskCard(
                                 task: task,
+                                selectionMode: _selectionMode,
+                                isSelected: isSelected,
+                                onToggleSelect: () => _toggleTaskSelection(
+                                  task.id,
+                                  visibleIds,
+                                ),
                               );
                             },
                           ),
@@ -238,7 +269,389 @@ class _DownloadListState extends State<DownloadList> {
     );
   }
 
-  Widget _buildToolbar(BuildContext context) {
+  void _toggleSelectionMode(List<DownloadTask> activeTasks) {
+    setState(() {
+      _selectionMode = !_selectionMode;
+      if (!_selectionMode) {
+        _selectedTaskIds.clear();
+      } else {
+        final visibleIds = activeTasks.map((t) => t.id).toSet();
+        _selectedTaskIds.removeWhere((id) => !visibleIds.contains(id));
+      }
+    });
+  }
+
+  void _toggleTaskSelection(String taskId, Set<String> visibleIds) {
+    setState(() {
+      _selectedTaskIds.removeWhere((id) => !visibleIds.contains(id));
+      if (_selectedTaskIds.contains(taskId)) {
+        _selectedTaskIds.remove(taskId);
+      } else {
+        _selectedTaskIds.add(taskId);
+      }
+    });
+  }
+
+  Future<void> _batchResumeTasks(
+    IntegratedDownloadService service,
+    List<DownloadTask> selectedTasks,
+  ) async {
+    final targets = selectedTasks
+        .where((task) =>
+            task.status == DownloadStatus.paused ||
+            task.status == DownloadStatus.pending ||
+            task.status == DownloadStatus.failed)
+        .toList();
+    if (targets.isEmpty) return;
+
+    setState(() => _batchActionRunning = true);
+    int success = 0;
+    try {
+      for (final task in targets) {
+        try {
+          await service.resumeTask(task.id);
+          success++;
+        } catch (_) {}
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _batchActionRunning = false);
+        NotificationManager.of(context)?.showSuccess(
+          _isZh ? '批量开始完成' : 'Batch resume completed',
+          message: _isZh
+              ? '已开始/恢复 $success 个下载任务'
+              : 'Started or resumed $success download task(s)',
+        );
+      }
+    }
+  }
+
+  Future<void> _batchPauseTasks(
+    IntegratedDownloadService service,
+    List<DownloadTask> selectedTasks,
+  ) async {
+    final targets = selectedTasks
+        .where((task) =>
+            task.status == DownloadStatus.downloading ||
+            task.status == DownloadStatus.pending)
+        .toList();
+    if (targets.isEmpty) return;
+
+    setState(() => _batchActionRunning = true);
+    int success = 0;
+    try {
+      for (final task in targets) {
+        try {
+          await service.pauseTask(task.id);
+          success++;
+        } catch (_) {}
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _batchActionRunning = false);
+        NotificationManager.of(context)?.showInfo(
+          _isZh ? '批量暂停完成' : 'Batch pause completed',
+          message: _isZh
+              ? '已暂停 $success 个下载任务'
+              : 'Paused $success download task(s)',
+        );
+      }
+    }
+  }
+
+  Future<void> _batchDeleteTasks(
+    IntegratedDownloadService service,
+    List<DownloadTask> selectedTasks,
+  ) async {
+    if (selectedTasks.isEmpty) return;
+    bool deleteLocalFiles = false;
+    final hasLocalFiles = selectedTasks.any(
+      (task) => (task.filePath ?? '').trim().isNotEmpty,
+    );
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return ContentDialog(
+              title: Row(
+                children: [
+                  Icon(
+                    CustomIcons.FluentIcons.delete,
+                    size: 18,
+                    color: AppTheme.statusError,
+                  ),
+                  const SizedBox(width: 8),
+                  Text(_isZh ? '批量删除任务' : 'Batch delete tasks'),
+                ],
+              ),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    _isZh
+                        ? '确定要删除选中的 ${selectedTasks.length} 个下载任务吗？'
+                        : 'Delete ${selectedTasks.length} selected download task(s)?',
+                  ),
+                  if (hasLocalFiles) ...[
+                    const SizedBox(height: 14),
+                    Checkbox(
+                      checked: deleteLocalFiles,
+                      onChanged: (value) => setDialogState(
+                        () => deleteLocalFiles = value ?? false,
+                      ),
+                      content: Text(
+                        _isZh
+                            ? '同时删除对应的本地/临时文件'
+                            : 'Also delete local/temporary files on disk',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: AppTheme.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+              actions: [
+                Button(
+                  onPressed: () => Navigator.pop(dialogContext, false),
+                  child: Text(t.settingsCancelButton),
+                ),
+                FilledButton(
+                  style: ButtonStyle(
+                    backgroundColor:
+                        WidgetStateProperty.all(AppTheme.statusError),
+                  ),
+                  onPressed: () => Navigator.pop(dialogContext, true),
+                  child: Text(
+                    _isZh
+                        ? '删除 (${selectedTasks.length})'
+                        : 'Delete (${selectedTasks.length})',
+                  ),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _batchActionRunning = true);
+    int removed = 0;
+    int filesDeleted = 0;
+    try {
+      for (final task in selectedTasks) {
+        final filePath = task.filePath;
+        try {
+          await service.removeTask(task.id);
+          removed++;
+          _selectedTaskIds.remove(task.id);
+        } catch (_) {}
+
+        if (deleteLocalFiles && filePath != null && filePath.isNotEmpty) {
+          try {
+            final file = File(filePath);
+            if (await file.exists()) {
+              await file.delete();
+              filesDeleted++;
+            }
+          } catch (_) {}
+        }
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _batchActionRunning = false;
+          if (_selectedTaskIds.isEmpty) {
+            _selectionMode = false;
+          }
+        });
+        NotificationManager.of(context)?.showSuccess(
+          _isZh ? '批量删除完成' : 'Batch delete completed',
+          message: deleteLocalFiles
+              ? (_isZh
+                  ? '已移除 $removed 个任务，并删除 $filesDeleted 个本地文件'
+                  : 'Removed $removed task(s) and deleted $filesDeleted file(s)')
+              : (_isZh
+                  ? '已移除 $removed 个下载任务'
+                  : 'Removed $removed download task(s)'),
+        );
+      }
+    }
+  }
+
+  Widget _buildBatchActionBar(
+    BuildContext context,
+    IntegratedDownloadService service,
+    List<DownloadTask> activeTasks,
+    List<DownloadTask> selectedTasks,
+    Set<String> visibleIds,
+  ) {
+    final allSelected =
+        activeTasks.isNotEmpty && selectedTasks.length == activeTasks.length;
+    final someSelected = selectedTasks.isNotEmpty && !allSelected;
+    final hasSelection = selectedTasks.isNotEmpty && !_batchActionRunning;
+    final canResume = selectedTasks.any((task) =>
+        task.status == DownloadStatus.paused ||
+        task.status == DownloadStatus.pending ||
+        task.status == DownloadStatus.failed);
+    final canPause = selectedTasks.any((task) =>
+        task.status == DownloadStatus.downloading ||
+        task.status == DownloadStatus.pending);
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(20, 10, 20, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: AppTheme.surfaceCard,
+        borderRadius: BorderRadius.circular(AppTheme.radiusSm),
+        border: Border.all(
+          color: AppTheme.accentPrimary.withValues(alpha: 0.35),
+        ),
+      ),
+      child: Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        alignment: WrapAlignment.spaceBetween,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Checkbox(
+                checked: allSelected ? true : (someSelected ? null : false),
+                onChanged: _batchActionRunning
+                    ? null
+                    : (_) {
+                        setState(() {
+                          if (allSelected) {
+                            _selectedTaskIds.clear();
+                          } else {
+                            _selectedTaskIds
+                              ..clear()
+                              ..addAll(visibleIds);
+                          }
+                        });
+                      },
+                content: Text(
+                  _isZh
+                      ? '已选 ${selectedTasks.length} / ${activeTasks.length}'
+                      : '${selectedTasks.length} / ${activeTasks.length} selected',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: AppTheme.textPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Button(
+                onPressed: _batchActionRunning
+                    ? null
+                    : () {
+                        setState(() {
+                          for (final id in visibleIds) {
+                            if (_selectedTaskIds.contains(id)) {
+                              _selectedTaskIds.remove(id);
+                            } else {
+                              _selectedTaskIds.add(id);
+                            }
+                          }
+                        });
+                      },
+                child: Text(
+                  _isZh ? '反选' : 'Invert',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ),
+            ],
+          ),
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Button(
+                onPressed: hasSelection && canResume
+                    ? () => _batchResumeTasks(service, selectedTasks)
+                    : null,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(CustomIcons.FluentIcons.play, size: 12),
+                    const SizedBox(width: 6),
+                    Text(
+                      _isZh ? '开始' : 'Start',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              Button(
+                onPressed: hasSelection && canPause
+                    ? () => _batchPauseTasks(service, selectedTasks)
+                    : null,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(CustomIcons.FluentIcons.pause, size: 12),
+                    const SizedBox(width: 6),
+                    Text(
+                      _isZh ? '暂停' : 'Pause',
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              FilledButton(
+                style: ButtonStyle(
+                  backgroundColor: WidgetStateProperty.resolveWith((states) {
+                    if (states.isDisabled) {
+                      return AppTheme.statusError.withValues(alpha: 0.35);
+                    }
+                    return AppTheme.statusError;
+                  }),
+                ),
+                onPressed: hasSelection
+                    ? () => _batchDeleteTasks(service, selectedTasks)
+                    : null,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      CustomIcons.FluentIcons.delete,
+                      size: 12,
+                      color: Colors.white,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      _isZh ? '批量删除' : 'Delete',
+                      style: const TextStyle(fontSize: 12, color: Colors.white),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              FluentIconButton(
+                icon: CustomIcons.FluentIcons.chrome_close,
+                tooltip: _isZh ? '退出批量管理' : 'Exit batch mode',
+                size: 28,
+                iconSize: 12,
+                onPressed: () => _toggleSelectionMode(activeTasks),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildToolbar(BuildContext context, List<DownloadTask> activeTasks) {
     // WinUI 3 CommandBar：subtle 图标按钮 32×32，按钮间距 4，
     // 生效中的筛选用 accent 填充表达“已激活”，而不是把图标染色了事。
     return Container(
@@ -272,6 +685,15 @@ class _DownloadListState extends State<DownloadList> {
                 : CustomIcons.FluentIcons.sort_up,
             tooltip: t.downloadSortTitle,
             onPressed: () => _showSortDialog(context),
+          ),
+          const SizedBox(width: 4),
+          FluentIconButton(
+            icon: CustomIcons.FluentIcons.list,
+            tooltip: _selectionMode
+                ? (_isZh ? '退出批量管理' : 'Exit batch mode')
+                : (_isZh ? '批量管理' : 'Batch manage'),
+            selected: _selectionMode,
+            onPressed: () => _toggleSelectionMode(activeTasks),
           ),
           const Spacer(),
           // 生效中的筛选条件：WinUI 可移除标签
@@ -777,8 +1199,16 @@ class _FadeUpEntrance extends StatelessWidget {
 
 class _DownloadTaskCard extends StatefulWidget {
   final DownloadTask task;
+  final bool selectionMode;
+  final bool isSelected;
+  final VoidCallback? onToggleSelect;
 
-  const _DownloadTaskCard({required this.task});
+  const _DownloadTaskCard({
+    required this.task,
+    this.selectionMode = false,
+    this.isSelected = false,
+    this.onToggleSelect,
+  });
 
   @override
   State<_DownloadTaskCard> createState() => _DownloadTaskCardState();
@@ -847,62 +1277,81 @@ class _DownloadTaskCardState extends State<_DownloadTaskCard> {
         context.select<GeoIpService, bool>((geo) => geo.enabled);
     final isActive = widget.task.status == DownloadStatus.downloading;
 
+    final isSelected = widget.selectionMode && widget.isSelected;
     // WinUI 3 卡片：surfaceCard + 中性描边，hover 仅 subtle 填充变化；
     // 活跃任务保留 subtle accent 描边作为功能提示
     return AnimatedCard(
       margin: EdgeInsets.zero,
       padding: EdgeInsets.zero,
-      backgroundColor: AppTheme.surfaceCard,
-      hoverColor: AppTheme.surfaceCardHover,
-      borderColor: isActive
-          ? AppTheme.accentPrimary.withValues(alpha: 0.32)
-          : AppTheme.borderDefault,
-      hoverBorderColor: isActive
-          ? AppTheme.accentPrimary.withValues(alpha: 0.32)
-          : AppTheme.borderStrong,
+      backgroundColor: isSelected
+          ? AppTheme.accentPrimary.withValues(alpha: 0.08)
+          : AppTheme.surfaceCard,
+      hoverColor: isSelected
+          ? AppTheme.accentPrimary.withValues(alpha: 0.12)
+          : AppTheme.surfaceCardHover,
+      borderColor: isSelected
+          ? AppTheme.accentPrimary.withValues(alpha: 0.65)
+          : isActive
+              ? AppTheme.accentPrimary.withValues(alpha: 0.32)
+              : AppTheme.borderDefault,
+      hoverBorderColor: isSelected
+          ? AppTheme.accentPrimary
+          : isActive
+              ? AppTheme.accentPrimary.withValues(alpha: 0.32)
+              : AppTheme.borderStrong,
       borderRadius: AppTheme.radiusSm,
       enableScaleAnimation: false,
-      enableGlowAnimation: isActive,
+      enableGlowAnimation: isActive && !widget.selectionMode,
+      onTap: widget.selectionMode ? widget.onToggleSelect : null,
       child: Stack(
         children: [
-          // 背景速度折线图（下载中/暂停/失败时显示）
+          // 背景速度折线图（使用局部 ImageFiltered 代替 BackdropFilter，避免滚动/切页时多卡片逐帧回读屏幕背景）
           if (_showSpeedChart &&
               (widget.task.status == DownloadStatus.downloading ||
                   widget.task.status == DownloadStatus.paused ||
                   widget.task.status == DownloadStatus.failed))
             Positioned.fill(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-                child: SpeedChartWidget(
-                  taskId: widget.task.id,
-                  currentSpeed: widget.task.speed ?? 0,
-                  status: widget.task.status == DownloadStatus.paused
-                      ? 'paused'
-                      : widget.task.status == DownloadStatus.failed
-                          ? 'failed'
-                          : 'downloading',
-                  colorName: _chartColor,
-                  position: _chartPosition == 'low'
-                      ? ChartPosition.low
-                      : _chartPosition == 'high'
-                          ? ChartPosition.high
-                          : ChartPosition.mid,
-                  progress: widget.task.progress.clamp(0.0, 1.0),
-                ),
-              ),
-            ),
-          // 毛玻璃层（在曲线之上、内容之下）
-          if (_showSpeedChart &&
-              _showChartFrost &&
-              (widget.task.status == DownloadStatus.downloading ||
-                  widget.task.status == DownloadStatus.paused ||
-                  widget.task.status == DownloadStatus.failed))
-            Positioned.fill(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(AppTheme.radiusSm),
-                child: BackdropFilter(
-                  filter: ImageFilter.blur(sigmaX: 1.5, sigmaY: 1.5),
-                  child: Container(color: Colors.transparent),
+              child: RepaintBoundary(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(AppTheme.radiusSm),
+                  clipBehavior: Clip.hardEdge,
+                  child: _showChartFrost
+                      ? ImageFiltered(
+                          imageFilter:
+                              ImageFilter.blur(sigmaX: 1.5, sigmaY: 1.5),
+                          child: SpeedChartWidget(
+                            taskId: widget.task.id,
+                            currentSpeed: widget.task.speed ?? 0,
+                            status: widget.task.status == DownloadStatus.paused
+                                ? 'paused'
+                                : widget.task.status == DownloadStatus.failed
+                                    ? 'failed'
+                                    : 'downloading',
+                            colorName: _chartColor,
+                            position: _chartPosition == 'low'
+                                ? ChartPosition.low
+                                : _chartPosition == 'high'
+                                    ? ChartPosition.high
+                                    : ChartPosition.mid,
+                            progress: widget.task.progress.clamp(0.0, 1.0),
+                          ),
+                        )
+                      : SpeedChartWidget(
+                          taskId: widget.task.id,
+                          currentSpeed: widget.task.speed ?? 0,
+                          status: widget.task.status == DownloadStatus.paused
+                              ? 'paused'
+                              : widget.task.status == DownloadStatus.failed
+                                  ? 'failed'
+                                  : 'downloading',
+                          colorName: _chartColor,
+                          position: _chartPosition == 'low'
+                              ? ChartPosition.low
+                              : _chartPosition == 'high'
+                                  ? ChartPosition.high
+                                  : ChartPosition.mid,
+                          progress: widget.task.progress.clamp(0.0, 1.0),
+                        ),
                 ),
               ),
             ),
@@ -962,6 +1411,15 @@ class _DownloadTaskCardState extends State<_DownloadTaskCard> {
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        if (widget.selectionMode) ...[
+          Padding(
+            padding: const EdgeInsets.only(top: 10, right: 12),
+            child: Checkbox(
+              checked: widget.isSelected,
+              onChanged: (_) => widget.onToggleSelect?.call(),
+            ),
+          ),
+        ],
         // 文件图标
         FileIconWidget(
           fileName: widget.task.fileName,

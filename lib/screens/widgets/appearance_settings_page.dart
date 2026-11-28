@@ -1508,6 +1508,18 @@ class _AppearanceSettingsPageState extends State<AppearanceSettingsPage> {
       children: [
         const SizedBox(height: 8),
 
+        // 页面切换动效设置（WinUI 3 官方 + Google animations 切换槽）
+        _buildSection(
+          context,
+          searchId: 'appearancePageTransition',
+          title: isChinese ? '页面切换动效' : 'Page Transition Animation',
+          icon: CustomIcons.FluentIcons.getIcon('sparkle_20'),
+          children: [
+            _buildPageTransitionSection(context, clientConfig, isChinese),
+          ],
+        ),
+        const SizedBox(height: 24),
+
         // 窗口大小设置
         _buildSection(
           context,
@@ -2680,6 +2692,63 @@ class _AppearanceSettingsPageState extends State<AppearanceSettingsPage> {
           ],
         ),
       ],
+    );
+  }
+
+  Widget _buildPageTransitionSection(
+    BuildContext context,
+    ClientConfigService clientConfig,
+    bool isChinese,
+  ) {
+    final selectedStyle = clientConfig.getPageTransitionStyle();
+    final labels = <String, String>{
+      ClientConfigService.pageTransitionDrillIn:
+          isChinese ? 'WinUI 3 钻入缩放（默认）' : 'WinUI 3 Drill-In (Default)',
+      ClientConfigService.pageTransitionEntrance:
+          isChinese ? 'WinUI 3 标准上移' : 'WinUI 3 Entrance',
+      ClientConfigService.pageTransitionSharedAxisScaled:
+          isChinese ? 'Google 景深缩放' : 'Google SharedAxis (Scaled)',
+      ClientConfigService.pageTransitionSharedAxisHorizontal:
+          isChinese ? 'Google 横向共享轴' : 'Google SharedAxis (Horizontal)',
+      ClientConfigService.pageTransitionFadeThrough:
+          isChinese ? 'Google 渐变穿透' : 'Google FadeThrough',
+      ClientConfigService.pageTransitionNone:
+          isChinese ? '关闭动效' : 'None (Instant)',
+    };
+    final value = labels.containsKey(selectedStyle)
+        ? selectedStyle
+        : ClientConfigService.pageTransitionDrillIn;
+
+    return _buildSettingItem(
+      context,
+      searchId: 'appearancePageTransitionStyle',
+      title: isChinese ? '切页动效风格' : 'Transition Style',
+      subtitle: isChinese
+          ? '选择主导航与设置分页的切换动画，默认使用 WinUI 3 钻入缩放'
+          : 'Choose animation for navigation and settings tabs (default: WinUI 3 Drill-In)',
+      trailing: SizedBox(
+        width: 250,
+        child: ComboBox<String>(
+          value: value,
+          isExpanded: true,
+          items: labels.entries
+              .map(
+                (entry) => ComboBoxItem<String>(
+                  value: entry.key,
+                  child: Text(
+                    entry.value,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              )
+              .toList(),
+          onChanged: (next) {
+            if (next != null) {
+              clientConfig.setPageTransitionStyle(next);
+            }
+          },
+        ),
+      ),
     );
   }
 

@@ -106,6 +106,8 @@ class FlutterWindow : public Win32Window {
   // window changes monitors (and therefore DPI) before being shown.
   int tray_menu_logical_width_ = 0;
   int tray_menu_logical_height_ = 0;
+  int popup_logical_width_ = 584;
+  int popup_logical_height_ = 412;
   std::vector<TrayMenuRegionRect> tray_menu_region_rects_;
   bool drag_suspend_ = true;
   bool launch_hidden_ = false;
@@ -114,6 +116,7 @@ class FlutterWindow : public Win32Window {
   bool flutter_surface_refresh_pending_ = true;
   bool first_frame_rendered_ = false;
   std::string pending_tray_payload_json_;
+  std::string pending_popup_payload_json_;
   WPARAM last_window_size_state_ = SIZE_RESTORED;
   bool clipboard_listener_registered_ = false;
   bool effect_configured_ = false;

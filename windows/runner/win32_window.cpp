@@ -33,11 +33,7 @@ constexpr const wchar_t kGetPreferredBrightnessRegValue[] = L"AppsUseLightTheme"
 
 // The number of Win32Window objects that currently exist.
 static int g_active_window_count = 0;
-#ifdef _DEBUG
-static bool g_native_render_logging_enabled = true;
-#else
 static bool g_native_render_logging_enabled = false;
-#endif
 
 using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
 

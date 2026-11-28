@@ -4389,6 +4389,24 @@ abstract class AppLocalizations {
   /// **'新建下载'**
   String get popupDownloadTitle;
 
+  /// No description provided for @popupDownloadRequestDetails.
+  ///
+  /// In zh, this message translates to:
+  /// **'请求详情'**
+  String get popupDownloadRequestDetails;
+
+  /// No description provided for @popupDownloadRequestHeaders.
+  ///
+  /// In zh, this message translates to:
+  /// **'请求头数量'**
+  String get popupDownloadRequestHeaders;
+
+  /// No description provided for @popupDownloadIncludedMetadata.
+  ///
+  /// In zh, this message translates to:
+  /// **'附带信息'**
+  String get popupDownloadIncludedMetadata;
+
   /// No description provided for @popupDownloadLinkLabel.
   ///
   /// In zh, this message translates to:
@@ -4518,13 +4536,13 @@ abstract class AppLocalizations {
   /// No description provided for @settingsPopupNsfxTextModeDefault.
   ///
   /// In zh, this message translates to:
-  /// **'Default NSFX附带版本号'**
+  /// **'附带版本号'**
   String get settingsPopupNsfxTextModeDefault;
 
   /// No description provided for @settingsPopupNsfxTextModeOld.
   ///
   /// In zh, this message translates to:
-  /// **'Old 老文案不带版本号'**
+  /// **'不附带版本号'**
   String get settingsPopupNsfxTextModeOld;
 
   /// No description provided for @settingsPopupNsfxTextModeHidden.

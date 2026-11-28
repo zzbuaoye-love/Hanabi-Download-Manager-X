@@ -2483,6 +2483,15 @@ class AppLocalizationsEn extends AppLocalizations {
   String get popupDownloadTitle => 'New download';
 
   @override
+  String get popupDownloadRequestDetails => 'Request details';
+
+  @override
+  String get popupDownloadRequestHeaders => 'Request headers';
+
+  @override
+  String get popupDownloadIncludedMetadata => 'Included metadata';
+
+  @override
   String get popupDownloadLinkLabel => 'Download link';
 
   @override
@@ -2552,10 +2561,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get settingsPopupNsfxTextModeTitle => 'Popup Footer Text';
 
   @override
-  String get settingsPopupNsfxTextModeDefault => 'Default (With NSFX version)';
+  String get settingsPopupNsfxTextModeDefault => 'Comes with version number';
 
   @override
-  String get settingsPopupNsfxTextModeOld => 'Old (Without version)';
+  String get settingsPopupNsfxTextModeOld => 'No version number attached';
 
   @override
   String get settingsPopupNsfxTextModeHidden => 'Hidden';

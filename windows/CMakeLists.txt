@@ -103,7 +103,9 @@ install(CODE "
   endif()
 " COMPONENT Runtime)
 
-install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
+install(FILES "runner/native_messaging/hanabi-firefox.json" "runner/native_messaging/hanabi-chromium.json"
+  DESTINATION "${CMAKE_INSTALL_PREFIX}" COMPONENT Runtime)
+install(TARGETS ${BINARY_NAME} HanabiBrowserHost RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
 
 install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"

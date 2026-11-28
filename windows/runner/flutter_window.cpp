@@ -367,6 +367,12 @@ bool FlutterWindow::OnCreate() {
       pending_tray_payload_json_.clear();
       SendTrayMenuPayloadToFlutter(pending_payload);
     }
+    if (kind_ == WindowKind::kPopup &&
+        !pending_popup_payload_json_.empty()) {
+      std::string pending_payload = std::move(pending_popup_payload_json_);
+      pending_popup_payload_json_.clear();
+      SendPopupPayloadToFlutter(pending_payload);
+    }
     LogA("NextFrameCallback end");
   });
 
@@ -503,7 +509,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       // programmatic layout and placement-state transitions. Applying the
       // width nudge to every WM_SIZE doubles resize traffic and can visibly
       // stutter around responsive-layout breakpoints.
-      if (kind_ == WindowKind::kTrayMenu) {
+      if (kind_ == WindowKind::kTrayMenu || kind_ == WindowKind::kPopup) {
         if (wparam != SIZE_MINIMIZED && !::IsWindowVisible(hwnd)) {
           flutter_surface_refresh_pending_ = true;
         }
@@ -922,72 +928,74 @@ void FlutterWindow::SetupMethodChannel() {
           GetWindowRect(hwnd, &rect);
           const int current_width = rect.right - rect.left;
           int width = current_width;
+          bool has_explicit_width = false;
 
           auto width_it = arguments->find(flutter::EncodableValue("width"));
           if (width_it != arguments->end()) {
             if (const int32_t* int32_value =
                     std::get_if<int32_t>(&width_it->second)) {
               width = *int32_value;
+              has_explicit_width = true;
             } else if (const int64_t* int64_value =
                            std::get_if<int64_t>(&width_it->second)) {
               width = static_cast<int>(*int64_value);
+              has_explicit_width = true;
             } else {
               result->Error("INVALID_ARGUMENT", "Width must be int");
               return;
             }
           }
 
-          const int min_width = kind_ == WindowKind::kTrayMenu
-                                    ? 172
-                                    : kind_ == WindowKind::kPopup ? 520
-                                                                  : current_width;
-          // The tray window is an envelope: main panel (<=228) + gap +
-          // widest submenu (<=228) + insets (24) can reach ~490 logical px.
-          // The old 420 cap silently sliced the submenu off at the right
-          // edge whenever both panels were near their maximum width.
-          const int max_width = kind_ == WindowKind::kTrayMenu
-                                    ? 560
-                                    : kind_ == WindowKind::kPopup ? 720
-                                                                  : current_width;
-          const int min_height =
-              kind_ == WindowKind::kTrayMenu ? 120 : 220;
-          const int max_height =
-              kind_ == WindowKind::kTrayMenu ? 600 : 900;
-          const int safe_width = std::max(min_width, std::min(max_width, width));
-          const int safe_height = std::max(min_height, std::min(max_height, height));
+          int target_width = current_width;
+          int target_height = height;
           if (kind_ == WindowKind::kTrayMenu) {
-            // Remembered so positionTrayMenu can re-derive the physical size
-            // after moving the window onto a monitor with a different DPI.
+            const int safe_width = std::max(172, std::min(560, width));
+            const int safe_height = std::max(120, std::min(600, height));
             tray_menu_logical_width_ = safe_width;
             tray_menu_logical_height_ = safe_height;
+            target_width = ScaleForWindowDpi(hwnd, safe_width);
+            target_height = ScaleForWindowDpi(hwnd, safe_height);
+          } else if (kind_ == WindowKind::kPopup) {
+            const int logical_width =
+                has_explicit_width
+                    ? std::max(500, std::min(760, width))
+                    : (popup_logical_width_ > 0 ? popup_logical_width_ : 584);
+            const int logical_height = std::max(220, std::min(880, height));
+            popup_logical_width_ = logical_width;
+            popup_logical_height_ = logical_height;
+            target_width = has_explicit_width
+                               ? ScaleForWindowDpi(hwnd, logical_width)
+                               : (current_width > 0
+                                      ? current_width
+                                      : ScaleForWindowDpi(hwnd, logical_width));
+            target_height = ScaleForWindowDpi(hwnd, logical_height);
+          } else {
+            const int safe_height = std::max(220, std::min(900, height));
+            target_width = current_width;
+            target_height = safe_height;
           }
-          const int target_width = kind_ == WindowKind::kTrayMenu
-                                       ? ScaleForWindowDpi(hwnd, safe_width)
-                                       : safe_width;
-          const int target_height = kind_ == WindowKind::kTrayMenu
-                                        ? ScaleForWindowDpi(hwnd, safe_height)
-                                        : safe_height;
 
           const bool suspended_here = backdrop_controller_ &&
                                       backdrop_controller_
                                           ->SuspendLegacyEffectForMove();
 
-          // A visible tray menu growing for a submenu must stay inside the
-          // work area: near the screen's right edge the growth direction is
-          // off-screen, so shift the window left/up by exactly the overflow.
+          // Keep growing tray menus and popup stages inside the monitor work
+          // area so bottom action bars never slip underneath the taskbar.
           int new_x = rect.left;
           int new_y = rect.top;
           UINT position_flags =
               SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER;
           bool reposition = false;
-          if (kind_ == WindowKind::kTrayMenu && IsWindowVisible(hwnd)) {
+          if ((kind_ == WindowKind::kTrayMenu || kind_ == WindowKind::kPopup) &&
+              IsWindowVisible(hwnd)) {
             MONITORINFO monitor_info{};
             monitor_info.cbSize = sizeof(monitor_info);
             if (GetMonitorInfo(
                     MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
                     &monitor_info)) {
               const RECT& work_area = monitor_info.rcWork;
-              const int edge_margin = ScaleForWindowDpi(hwnd, 2);
+              const int edge_margin = ScaleForWindowDpi(
+                  hwnd, kind_ == WindowKind::kPopup ? 8 : 2);
               if (new_x + target_width > work_area.right - edge_margin) {
                 new_x = work_area.right - edge_margin - target_width;
               }
@@ -1045,6 +1053,8 @@ void FlutterWindow::SetupMethodChannel() {
           const auto* arguments = std::get_if<flutter::EncodableMap>(call.arguments());
           if (arguments) {
             const bool first_effect_configuration = !effect_configured_;
+            const int previous_effect_mode = effect_mode_;
+            const bool previous_dark_mode = dark_mode_;
             auto itMode = arguments->find(flutter::EncodableValue("mode"));
             auto itAlpha = arguments->find(flutter::EncodableValue("alpha"));
             auto itRoundedCorners =
@@ -1098,11 +1108,16 @@ void FlutterWindow::SetupMethodChannel() {
             effect_configured_ = true;
             const WindowBackdropApplyResult apply_result =
                 ApplyWindowEffect(GetHandle(), force);
+            const bool material_transitioned =
+                previous_effect_mode != effect_mode_ ||
+                previous_dark_mode != dark_mode_;
             // Dart applies the initial material only after window_manager has
-            // committed the launch size. Refreshing here avoids consuming the
-            // one-shot surface correction on an earlier bootstrap WM_SIZE.
+            // committed the launch size. Also refresh whenever force is set or
+            // the backdrop mode/theme transitions so DWM recommits the
+            // transparent Flutter child swapchain immediately.
             if (kind_ == WindowKind::kMain && flutter_controller_ &&
-                (force || first_effect_configuration)) {
+                (force || first_effect_configuration ||
+                 material_transitioned)) {
               RefreshFlutterSurface();
               flutter_surface_refresh_pending_ = false;
             }
@@ -1485,7 +1500,9 @@ void FlutterWindow::BringWindowToFront() {
     // A hidden transparent host can accept child WM_SIZE messages without DWM
     // committing the new Flutter swapchain. Refresh once the parent is visible
     // so cold-start and tray-restore frames use the current client bounds.
-    if (kind_ == WindowKind::kMain && flutter_controller_) {
+    if ((kind_ == WindowKind::kMain ||
+         (kind_ == WindowKind::kPopup && flutter_surface_refresh_pending_)) &&
+        flutter_controller_) {
       RefreshFlutterSurface();
       flutter_surface_refresh_pending_ = false;
     }
@@ -1572,15 +1589,11 @@ bool FlutterWindow::RefreshFlutterSurface() {
     return false;
   }
 
-  if (kind_ == WindowKind::kPopup) {
-    flutter_controller_->ForceRedraw();
-    return true;
-  }
-
   const HWND host = GetHandle();
   const HWND view = flutter_controller_->view()->GetNativeWindow();
   RECT client{};
   if (!host || !view || !::GetClientRect(host, &client)) {
+    flutter_controller_->ForceRedraw();
     return false;
   }
 
@@ -1741,6 +1754,10 @@ void FlutterWindow::SendPopupPayloadToFlutter(
       !flutter_controller_ || !flutter_controller_->engine()) {
     return;
   }
+  if (!first_frame_rendered_) {
+    pending_popup_payload_json_ = payload_json;
+    return;
+  }
 
   flutter::MethodChannel<> popup_channel(
       flutter_controller_->engine()->messenger(),
@@ -1764,7 +1781,7 @@ bool FlutterWindow::CreatePopupWindow(
     auto& popup_window = g_popup_windows.front();
     const HWND existing_hwnd =
         popup_window ? popup_window->GetHandle() : nullptr;
-    if (existing_hwnd) {
+    if (existing_hwnd && ::IsWindow(existing_hwnd)) {
       if (effect_override != nullptr) {
         popup_window->effect_mode_ = effect_override->effect_mode;
         popup_window->effect_alpha_ = effect_override->effect_alpha;
@@ -1784,12 +1801,23 @@ bool FlutterWindow::CreatePopupWindow(
 
       SetWindowTextW(existing_hwnd, window_title.c_str());
       popup_window->SendPopupPayloadToFlutter(payload_json);
-      CenterWindowOnWorkArea(existing_hwnd);
-      popup_window->ApplyWindowEffect(existing_hwnd, true);
+      if (!::IsIconic(existing_hwnd)) {
+        const int logical_w = popup_window->popup_logical_width_ > 0
+                                  ? popup_window->popup_logical_width_
+                                  : 584;
+        const int logical_h = popup_window->popup_logical_height_ > 0
+                                  ? popup_window->popup_logical_height_
+                                  : 412;
+        SetWindowPos(existing_hwnd, nullptr, 0, 0,
+                     ScaleForWindowDpi(existing_hwnd, logical_w),
+                     ScaleForWindowDpi(existing_hwnd, logical_h),
+                     SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                         SWP_NOZORDER);
+        CenterWindowOnWorkArea(existing_hwnd);
+      }
+      popup_window->RefreshWindowEffectState();
       InvalidateRect(existing_hwnd, nullptr, TRUE);
-      ::ShowWindow(existing_hwnd, SW_SHOW);
-      SetForegroundWindow(existing_hwnd);
-      SetFocus(existing_hwnd);
+      popup_window->BringWindowToFront();
       LogA("Reused existing popup window");
       return true;
     }
@@ -1802,6 +1830,8 @@ bool FlutterWindow::CreatePopupWindow(
 
   auto popup_window = std::make_unique<FlutterWindow>(
       popup_project, WindowKind::kPopup);
+  popup_window->popup_logical_width_ = 584;
+  popup_window->popup_logical_height_ = 412;
   if (effect_override != nullptr) {
     popup_window->effect_mode_ = effect_override->effect_mode;
     popup_window->effect_alpha_ = effect_override->effect_alpha;
@@ -1820,7 +1850,7 @@ bool FlutterWindow::CreatePopupWindow(
   }
 
   Win32Window::Point origin(120, 120);
-  Win32Window::Size size(565, 388);
+  Win32Window::Size size(584, 412);
   if (!popup_window->Create(window_title, origin, size)) {
     return false;
   }

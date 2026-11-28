@@ -20,6 +20,7 @@ import 'services/download_listener_service.dart';
 import 'services/clipboard_listener_service.dart';
 import 'services/system_tray_service.dart';
 import 'services/app_logger_service.dart';
+import 'services/browser_extension_monitor_service.dart';
 import 'services/logger_service.dart';
 import 'services/log_capture.dart';
 import 'services/network_status_service.dart';
@@ -324,6 +325,8 @@ void main(List<String> args) async {
 
     appLogger.info('App', 'Application starting...');
     await clientConfig.initialize();
+    // 配置就绪后再按用户设置同步原生渲染日志开关，避免在 clientConfig 未加载时误判
+    await NativeRenderLogService().start();
     await quickPathService.initialize(clientConfig.configDir);
     await developerMode.loadSettings();
     await fontService.loadFont();
@@ -396,6 +399,7 @@ void main(List<String> args) async {
             create: (context) => IntegratedDownloadService(),
           ),
           ChangeNotifierProvider.value(value: appLogger),
+          ChangeNotifierProvider.value(value: BrowserExtensionMonitorService()),
           ChangeNotifierProvider.value(value: DownloadFailureStatsService()),
           ChangeNotifierProvider.value(value: networkStatus),
           ChangeNotifierProvider.value(value: developerMode),
@@ -441,6 +445,7 @@ class _MyAppState extends State<MyApp>
   bool _syncingPopupBridge = false;
   bool _oobeDialogShown = false;
   bool _isShuttingDown = false;
+  Brightness? _lastSyncedWindowBrightness;
 
   @override
   void initState() {
@@ -998,37 +1003,72 @@ class _MyAppState extends State<MyApp>
     }
     AppTheme.applyPluginOverrides(activeThemeOverrides);
 
-    return Consumer3<FontService, ClientConfigService, LocalizationService>(
-      builder:
-          (context, fontService, clientConfig, localizationService, child) {
+    // 精准选择真正影响根级 FluentApp 主题/字号/语言/字体的字段，
+    // 避免窗口尺寸定时保存、下载参数修改、日志配置更新等无关通知触发整棵应用树重建。
+    return Selector3<
+        FontService,
+        ClientConfigService,
+        LocalizationService,
+        ({
+          String themeModeRaw,
+          bool classicVisuals,
+          double scaleFactor,
+          Locale effectiveLocale,
+          int localeRevision,
+          String fontPrimary,
+          String fontFallbacksKey,
+        })>(
+      selector: (_, fontService, clientConfig, localizationService) {
+        final locale = localizationService.effectiveLocale;
+        final stack = fontService.resolveFontStack(locale);
+        return (
+          themeModeRaw: clientConfig.getThemeMode(),
+          classicVisuals: clientConfig.getClassicControlVisuals(),
+          scaleFactor: clientConfig.getWindowScaleFactor(),
+          effectiveLocale: locale,
+          localeRevision: localizationService.revision,
+          fontPrimary: stack.primaryFamily,
+          fontFallbacksKey: stack.fallbackFamilies.join('|'),
+        );
+      },
+      builder: (context, appShellConfig, child) {
+        final localizationService = context.read<LocalizationService>();
+        final fontService = context.read<FontService>();
         final themeMode =
-            AppThemeModeStorage.fromStorageValue(clientConfig.getThemeMode());
+            AppThemeModeStorage.fromStorageValue(appShellConfig.themeModeRaw);
         final baseTheme = AppTheme.themeDataForMode(
           themeMode,
           platformBrightness:
               WidgetsBinding.instance.platformDispatcher.platformBrightness,
-          classicControlVisuals: clientConfig.getClassicControlVisuals(),
+          classicControlVisuals: appShellConfig.classicVisuals,
         );
         AppTheme.applyBrightness(
           baseTheme.brightness,
-          classicControlVisuals: clientConfig.getClassicControlVisuals(),
+          classicControlVisuals: appShellConfig.classicVisuals,
         );
-        unawaited(
-          context
-              .read<WindowEffectService>()
-              .setThemeBrightness(baseTheme.brightness),
-        );
+        if (_lastSyncedWindowBrightness != baseTheme.brightness) {
+          _lastSyncedWindowBrightness = baseTheme.brightness;
+          final targetBrightness = baseTheme.brightness;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+            unawaited(
+              context
+                  .read<WindowEffectService>()
+                  .setThemeBrightness(targetBrightness),
+            );
+          });
+        }
         final typography = baseTheme.typography;
-        final scaleFactor = clientConfig.getWindowScaleFactor();
+        final scaleFactor = appShellConfig.scaleFactor;
         final fontStack =
-            fontService.resolveFontStack(localizationService.effectiveLocale);
+            fontService.resolveFontStack(appShellConfig.effectiveLocale);
         final fontFamily = fontStack.primaryFamily;
         final fontFallbacks = fontStack.fallbackFamilies;
 
         return fluent.FluentApp(
           navigatorKey: navigatorKey,
           title: 'Hanabi Download ManagerX',
-          locale: localizationService.effectiveLocale,
+          locale: appShellConfig.effectiveLocale,
           onGenerateTitle: (context) => AppLocalizations.of(context)!.appTitle,
           localizationsDelegates: [
             AppLocalizationsDelegate(localizationService),
@@ -1039,7 +1079,7 @@ class _MyAppState extends State<MyApp>
           ],
           localeResolutionCallback: (locale, supportedLocales) {
             if (locale == null) {
-              return localizationService.effectiveLocale;
+              return appShellConfig.effectiveLocale;
             }
             return localizationService.resolveSupportedLocale(locale);
           },
@@ -1084,7 +1124,7 @@ class _MyAppState extends State<MyApp>
           builder: (context, child) {
             AppTheme.applyFluentTheme(
               fluent.FluentTheme.of(context),
-              classicControlVisuals: clientConfig.getClassicControlVisuals(),
+              classicControlVisuals: appShellConfig.classicVisuals,
             );
             Widget content = NotificationManager(
               child: child!,
