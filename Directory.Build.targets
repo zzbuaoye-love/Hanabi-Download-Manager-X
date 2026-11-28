@@ -1,0 +1,17 @@
+<Project>
+  <!-- Keep self-contained .NET 8 payloads above the vulnerable Brotli runtime
+       bundled with older SDKs. Newer SDK servicing versions take precedence. -->
+  <PropertyGroup>
+    <HanabiRuntimeFloor>8.0.34</HanabiRuntimeFloor>
+  </PropertyGroup>
+  <Target Name="ApplyHanabiRuntimeFloor" BeforeTargets="ProcessFrameworkReferences">
+    <ItemGroup>
+      <KnownILCompilerPack Update="Microsoft.DotNet.ILCompiler">
+        <ILCompilerPackVersion Condition="'%(KnownILCompilerPack.TargetFramework)' == 'net8.0' and '%(KnownILCompilerPack.ILCompilerPackVersion)' &lt; '$(HanabiRuntimeFloor)'">$(HanabiRuntimeFloor)</ILCompilerPackVersion>
+      </KnownILCompilerPack>
+      <KnownFrameworkReference Update="Microsoft.NETCore.App;Microsoft.WindowsDesktop.App;Microsoft.WindowsDesktop.App.WindowsForms;Microsoft.WindowsDesktop.App.WPF">
+        <LatestRuntimeFrameworkVersion Condition="'%(KnownFrameworkReference.TargetFramework)' == 'net8.0' and '%(KnownFrameworkReference.LatestRuntimeFrameworkVersion)' &lt; '$(HanabiRuntimeFloor)'">$(HanabiRuntimeFloor)</LatestRuntimeFrameworkVersion>
+      </KnownFrameworkReference>
+    </ItemGroup>
+  </Target>
+</Project>

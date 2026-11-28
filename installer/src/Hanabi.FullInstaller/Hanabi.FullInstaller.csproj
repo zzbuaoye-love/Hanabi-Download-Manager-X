@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>1.5.0</Version>
+    <AssemblyName>Hanabi.FullInstaller</AssemblyName>
+    <RootNamespace>Hanabi.FullInstaller</RootNamespace>
+    <Product>Hanabi Download Manager X Setup</Product>
+    <Company>ZZBuAoYe</Company>
+    <ApplicationIcon>..\..\..\assets\logo\logo.ico</ApplicationIcon>
+    <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
+    <PublishTrimmed>false</PublishTrimmed>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <NoWarn>$(NoWarn);CS9057</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia.Desktop" Version="12.1.1" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.1.1" />
+    <ProjectReference Include="..\Hanabi.Installer.Core\Hanabi.Installer.Core.csproj" />
+    <AvaloniaResource Include="..\..\..\assets\logo\logo.ico" Link="Assets\logo.ico" />
+    <AvaloniaResource Include="..\..\..\assets\logo\logo.png" Link="Assets\logo.png" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <AssemblyName>Hanabi.Installer.Core</AssemblyName>
+    <RootNamespace>Hanabi.Installer.Core</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Hanabi.Installer.Smoke" />
+    <Compile Include="../../../updater/dotnet/Hanabi.Updater.Core/InstalledFileInventory.cs" Link="InstalledFileInventory.cs" />
+  </ItemGroup>
+</Project>

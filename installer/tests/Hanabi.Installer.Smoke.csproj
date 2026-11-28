@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>Hanabi.Installer.Smoke</AssemblyName>
+    <RootNamespace>Hanabi.Installer.Smoke</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="obj\**\*.cs" />
+    <Compile Remove="VisualQa\**\*.cs" />
+    <ProjectReference Include="..\src\Hanabi.Installer.Core\Hanabi.Installer.Core.csproj" />
+  </ItemGroup>
+</Project>

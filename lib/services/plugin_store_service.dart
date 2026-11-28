@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:http/http.dart' as http;
 import 'package:path/path.dart' as path;
 
@@ -250,16 +252,42 @@ class PluginStoreService extends ChangeNotifier {
       throw StateError('Plugin store entry is not installable: ${entry.id}');
     }
 
-    final packageFile = await _downloadPackage(entry);
-    final packageSha256 =
-        await _signatureVerifier.verifyHashIfPresent(packageFile, entry.hash);
-    await _signatureVerifier.verifyStoreEntrySignature(
-      file: packageFile,
-      entry: entry,
-      index: _index,
-      packageSha256: packageSha256,
-    );
-    return _pluginService.installFromPackage(packageFile.path);
+    var trustedIndex = _index;
+    if (_activeSourceLabel != 'Custom') {
+      // Mirrors and the writable cache can advertise candidates. Resolve the
+      // actual package and its digest from the publisher before downloading.
+      final bundled = PluginStoreIndex.fromJsonString(
+          await rootBundle.loadString('plugins/store_index.json'));
+      bool matches(PluginStoreEntry item) =>
+          item.id == entry.id &&
+          item.version == entry.version &&
+          item.isInstallable &&
+          item.hash == entry.hash;
+      trustedIndex = bundled.entries.any(matches)
+          ? bundled
+          : PluginStoreIndex.fromJsonString(
+              await _loadIndexContent(defaultIndexUrl));
+      entry = trustedIndex.entries.firstWhere(matches,
+          orElse: () => throw StateError(
+              'Plugin release does not match the official index'));
+    }
+    if (!RegExp(r'^(sha256:)?[0-9a-fA-F]{64}$').hasMatch(entry.hash)) {
+      throw StateError('Plugin package requires a SHA-256 digest');
+    }
+    final directory =
+        await Directory(_pluginService.cacheDir).createTemp('package-');
+    try {
+      final (packageFile, digest) = await _downloadPackage(entry, directory);
+      _signatureVerifier.verifyDigest(digest, entry.hash);
+      await _signatureVerifier.verifyStoreEntrySignature(
+          file: packageFile,
+          entry: entry,
+          index: trustedIndex,
+          packageSha256: digest);
+      return await _pluginService.installFromPackage(packageFile.path);
+    } finally {
+      await directory.delete(recursive: true);
+    }
   }
 
   List<PluginStoreEntry> availableUpdates() {
@@ -281,26 +309,39 @@ class PluginStoreService extends ChangeNotifier {
     return installed;
   }
 
-  Future<File> _downloadPackage(PluginStoreEntry entry) async {
+  Future<(File, String)> _downloadPackage(
+      PluginStoreEntry entry, Directory directory) async {
     final uri = Uri.parse(entry.downloadUrl);
-    final fileName = path.basename(uri.path).isEmpty
-        ? '${entry.id}-${entry.version}.hanabi-plugin.zip'
-        : path.basename(uri.path);
-    final target = File(path.join(_pluginService.cacheDir, fileName));
-
-    if (uri.scheme == 'file') {
-      return File(uri.toFilePath()).copy(target.path);
+    final target = File(path.join(directory.path, 'package.zip'));
+    final client = http.Client();
+    try {
+      Stream<List<int>> source;
+      if (uri.scheme == 'file' || uri.scheme.isEmpty) {
+        source = File(uri.scheme.isEmpty ? entry.downloadUrl : uri.toFilePath())
+            .openRead();
+      } else {
+        final response = await client
+            .send(http.Request('GET', uri))
+            .timeout(const Duration(seconds: 30));
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          throw StateError(
+              'Plugin package returned HTTP ${response.statusCode}');
+        }
+        source = response.stream.timeout(const Duration(seconds: 30));
+      }
+      final output = await target.open(mode: FileMode.write);
+      try {
+        final digest = await sha256.bind(source.asyncMap((chunk) async {
+          await output.writeFrom(chunk);
+          return chunk;
+        })).first;
+        return (target, digest.toString());
+      } finally {
+        await output.close();
+      }
+    } finally {
+      client.close();
     }
-    if (uri.scheme.isEmpty) {
-      return File(entry.downloadUrl).copy(target.path);
-    }
-
-    final response = await http.get(uri).timeout(const Duration(minutes: 2));
-    if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw StateError('plugin package returned HTTP ${response.statusCode}');
-    }
-    await target.writeAsBytes(response.bodyBytes);
-    return target;
   }
 
   int _compareVersion(String left, String right) {

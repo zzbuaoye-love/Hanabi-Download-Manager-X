@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>1.5.0</Version>
+    <AssemblyName>Hanabi.UpdateInstaller</AssemblyName>
+    <RootNamespace>Hanabi.UpdateInstaller</RootNamespace>
+    <Product>Hanabi Download Manager X Update</Product>
+    <Company>ZZBuAoYe</Company>
+    <ApplicationIcon>..\..\..\assets\logo\logo.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Hanabi.Installer.Core\Hanabi.Installer.Core.csproj" />
+  </ItemGroup>
+</Project>

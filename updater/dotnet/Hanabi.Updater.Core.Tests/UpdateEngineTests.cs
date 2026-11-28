@@ -19,7 +19,7 @@ public sealed class UpdateEngineTests
 
         try
         {
-            var engine = new UpdateEngine(CreateArguments(appPath, packagePath));
+            var engine = new UpdateEngine(CreateArguments(appPath, packagePath), new ReleaseMetadata(packagePath));
             var reports = new List<UpdateProgress>();
 
             await engine.RunAsync(
@@ -58,7 +58,7 @@ public sealed class UpdateEngineTests
 
         try
         {
-            var engine = new UpdateEngine(CreateArguments(appPath, packagePath));
+            var engine = new UpdateEngine(CreateArguments(appPath, packagePath), new ReleaseMetadata(packagePath));
 
             await Assert.ThrowsAnyAsync<IOException>(() => engine.RunAsync(
                 new InlineProgress<UpdateProgress>(_ => { }),
@@ -71,6 +71,38 @@ public sealed class UpdateEngineTests
         finally
         {
             Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task RunAsync_RejectsLocalPackageWithDifferentReleaseDigest()
+    {
+        var root = CreateTemporaryDirectory();
+        try
+        {
+            var zip = Path.Combine(root, "local.zip");
+            var trusted = Path.Combine(root, "official.zip");
+            var exe = Path.Combine(root, "app", "HanabiDownloadManagerX.exe");
+            CreatePackage(zip, ("HanabiDownloadManagerX.exe", "changed"u8.ToArray()));
+            CreatePackage(trusted, ("HanabiDownloadManagerX.exe", "official"u8.ToArray()));
+            var engine = new UpdateEngine(CreateArguments(exe, zip), new ReleaseMetadata(trusted));
+            await Assert.ThrowsAsync<InvalidDataException>(() => engine.RunAsync(
+                new InlineProgress<UpdateProgress>(_ => { }), CancellationToken.None));
+            Assert.False(File.Exists(exe));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private sealed class ReleaseMetadata(string path) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(path)));
+            var json = System.Text.Json.JsonSerializer.Serialize(new[] { new {
+                tag_name = "test", assets = new[] { new { name = "Hanabi-win-x64.zip",
+                browser_download_url = "https://example.invalid/package.zip", digest = "sha256:" + digest } }
+            } });
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(json) });
         }
     }
 

@@ -10,19 +10,15 @@ class PluginSignatureVerifier {
   const PluginSignatureVerifier();
 
   Future<String> computeSha256(File file) async {
-    return sha256.convert(await file.readAsBytes()).toString();
+    return (await sha256.bind(file.openRead()).first).toString();
   }
 
-  Future<String> verifyHashIfPresent(File file, String expectedHash) async {
-    final actual = await computeSha256(file);
+  void verifyDigest(String actual, String expectedHash) {
     final normalized = _normalizeHash(expectedHash);
-    if (normalized == null) {
-      return actual;
-    }
-    if (actual.toLowerCase() != normalized.toLowerCase()) {
+    if (normalized == null ||
+        actual.toLowerCase() != normalized.toLowerCase()) {
       throw StateError('Plugin package hash mismatch');
     }
-    return actual;
   }
 
   Future<void> verifyStoreEntrySignature({

@@ -1,0 +1,7 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Hanabi.FullInstaller.Controls.BrandMark">
+  <Image Source="avares://Hanabi.FullInstaller/Assets/logo.png"
+         Stretch="Uniform"
+         RenderOptions.BitmapInterpolationMode="HighQuality" />
+</UserControl>

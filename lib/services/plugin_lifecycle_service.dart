@@ -457,11 +457,7 @@ class PluginLifecycleService extends ChangeNotifier {
         throw StateError('Unsupported plugin package format: $packagePath');
       }
 
-      final staging = Directory(path.join(
-        _cacheDir,
-        'install_${DateTime.now().millisecondsSinceEpoch}',
-      ));
-      await staging.create(recursive: true);
+      final staging = await Directory(_cacheDir).createTemp('install_');
       _diag.mark('install.package.staging.created', data: <String, Object?>{
         'packagePath': packagePath,
         'staging': staging.path,

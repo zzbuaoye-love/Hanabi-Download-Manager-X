@@ -14,9 +14,14 @@ public sealed class UpdateEngine
     private const long MaxExpandedPackageSize = 4L * 1024 * 1024 * 1024;
     private readonly UpdaterArguments _arguments;
 
-    public UpdateEngine(UpdaterArguments arguments)
+    private readonly HttpMessageHandler? _metadataHandler;
+
+    public UpdateEngine(UpdaterArguments arguments) : this(arguments, null) { }
+
+    internal UpdateEngine(UpdaterArguments arguments, HttpMessageHandler? metadataHandler)
     {
         _arguments = arguments;
+        _metadataHandler = metadataHandler;
     }
 
     public async Task RunAsync(IProgress<UpdateProgress> progress, CancellationToken cancellationToken)
@@ -43,13 +48,19 @@ public sealed class UpdateEngine
                 BuildTargetText(),
                 "正在检查更新参数和文件结构"));
 
+            using var metadataClient = new HttpClient(_metadataHandler ?? new HttpClientHandler { AllowAutoRedirect = false });
+            metadataClient.DefaultRequestHeaders.UserAgent.ParseAdd("HanabiUpdater/1.0");
+            var release = await ResolveDownloadTargetAsync(metadataClient, cancellationToken);
             var zipPath = _arguments.ZipPath;
             if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath))
             {
-                zipPath = await DownloadLatestReleaseAsync(progress, cancellationToken);
+                zipPath = await DownloadLatestReleaseAsync(release.DownloadUrl, release.TagName, release.Digest, progress, cancellationToken);
                 ownsDownloadedPackage = true;
             }
 
+            // Hold a read-only sharing lease through extraction so the checked bytes cannot be replaced on Windows.
+            using var packageLease = File.Open(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            await VerifyPackageAsync(packageLease, release.Digest, cancellationToken);
             var packageInfo = InspectPackage(zipPath);
             EnsureDiskSpace(
                 sessionRoot.FullName,
@@ -68,6 +79,7 @@ public sealed class UpdateEngine
             cancellationToken.ThrowIfCancellationRequested();
 
             ExtractPackage(zipPath, extractDirectory.FullName, progress, cancellationToken);
+            packageLease.Dispose();
 
             cancellationToken.ThrowIfCancellationRequested();
 
@@ -78,6 +90,8 @@ public sealed class UpdateEngine
                 backupDirectory.FullName,
                 installationJournal,
                 progress);
+            Hanabi.Installation.InstalledFileInventory.Update(appDirectory.FullName,
+                installationJournal.TouchedFiles.Select(file => Path.GetRelativePath(appDirectory.FullName, file)), []);
             CleanupReplacedFiles(installationJournal);
 
             progress.Report(new UpdateProgress(
@@ -138,6 +152,7 @@ public sealed class UpdateEngine
     }
 
     private async Task<string> DownloadLatestReleaseAsync(
+        string downloadUrl, string tagName, string digest,
         IProgress<UpdateProgress> progress,
         CancellationToken cancellationToken)
     {
@@ -164,7 +179,7 @@ public sealed class UpdateEngine
         };
         client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("HanabiUpdater", "1.0"));
 
-        var (downloadUrl, tagName) = await ResolveDownloadTargetAsync(client, cancellationToken);
+
         var destination = BuildDownloadCachePath(downloadUrl);
         CleanupStaleDownloadCache(Path.GetDirectoryName(destination)!, destination);
 
@@ -202,6 +217,8 @@ public sealed class UpdateEngine
                     tagName,
                     progress,
                     cancellationToken);
+                using var downloaded = File.OpenRead(destination);
+                await VerifyPackageAsync(downloaded, digest, cancellationToken);
                 return destination;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -228,6 +245,13 @@ public sealed class UpdateEngine
         throw new InvalidDataException(
             $"无法下载有效更新包：{lastDownloadError?.Message ?? "未知错误"}",
             lastDownloadError);
+    }
+
+    private static async Task VerifyPackageAsync(Stream stream, string digest, CancellationToken cancellationToken)
+    {
+        var actual = await SHA256.HashDataAsync(stream, cancellationToken);
+        if (!CryptographicOperations.FixedTimeEquals(actual, Convert.FromHexString(digest)))
+            throw new InvalidDataException("Update package does not match the official release digest");
     }
 
     private static string BuildDownloadCachePath(string downloadUrl)
@@ -263,18 +287,11 @@ public sealed class UpdateEngine
         }
     }
 
-    private async Task<(string DownloadUrl, string TagName)> ResolveDownloadTargetAsync(
+    private async Task<(string DownloadUrl, string TagName, string Digest)> ResolveDownloadTargetAsync(
         HttpClient client,
         CancellationToken cancellationToken)
     {
         var targetVersion = NormalizeVersion(_arguments.TargetVersion);
-        if (!string.IsNullOrWhiteSpace(_arguments.DownloadUrl))
-        {
-            return (_arguments.DownloadUrl, string.IsNullOrWhiteSpace(_arguments.TargetVersion)
-                ? "Unknown"
-                : _arguments.TargetVersion);
-        }
-
         var json = await FetchReleasesJsonAsync(client, cancellationToken);
         var releases = JsonNode.Parse(json)?.AsArray();
 
@@ -290,7 +307,15 @@ public sealed class UpdateEngine
             throw new InvalidDataException("没有找到符合条件的版本");
         }
 
-        var asset = SelectWindowsPackageAsset(targetRelease["assets"]?.AsArray());
+        var assets = targetRelease["assets"]?.AsArray();
+        var asset = SelectWindowsPackageAsset(assets);
+        if (!string.IsNullOrEmpty(_arguments.DownloadUrl) && assets is not null)
+        {
+            // Honor an explicitly selected Windows ZIP only when the publisher lists it.
+            var selected = assets.FirstOrDefault(item => item?["browser_download_url"]?.GetValue<string>() == _arguments.DownloadUrl);
+            if (selected is not null)
+                asset = SelectWindowsPackageAsset(new JsonArray(selected.DeepClone())) ?? asset;
+        }
 
         if (asset is null)
         {
@@ -304,41 +329,38 @@ public sealed class UpdateEngine
         }
 
         var tagName = targetRelease["tag_name"]?.GetValue<string>() ?? "Unknown";
-        return (downloadUrl, tagName);
+        var digest = asset["digest"]?.GetValue<string>();
+        if (digest is null || !System.Text.RegularExpressions.Regex.IsMatch(digest, "^sha256:[a-fA-F0-9]{64}$"))
+            throw new InvalidDataException("Official release has no valid SHA-256 digest");
+        return (downloadUrl, tagName, digest[7..]);
     }
 
-    private async Task<string> FetchReleasesJsonAsync(HttpClient client, CancellationToken cancellationToken)
+    private static async Task<string> FetchReleasesJsonAsync(HttpClient client, CancellationToken cancellationToken)
     {
         const string apiUrl = "https://api.github.com/repos/buaoyezz/Hanabi-Download-Manager-X/releases";
         Exception? lastError = null;
-        var candidates = _arguments.SkipMirror
-            ? new[] { apiUrl }
-            : BuildGitHubUrlCandidates(apiUrl);
-        foreach (var candidateUrl in candidates)
+        for (var attempt = 1; attempt <= 2; attempt++)
         {
-            for (var attempt = 1; attempt <= 2; attempt++)
+            try
             {
-                try
+                using var apiRequest = new HttpRequestMessage(HttpMethod.Get, apiUrl);
+                apiRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(15));
+                using var response = await client.SendAsync(apiRequest, timeout.Token);
+                response.EnsureSuccessStatusCode();
+                return await response.Content.ReadAsStringAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+                if (attempt < 2)
                 {
-                    using var apiRequest = new HttpRequestMessage(HttpMethod.Get, candidateUrl);
-                    apiRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                    timeout.CancelAfter(TimeSpan.FromSeconds(15));
-                    using var response = await client.SendAsync(apiRequest, timeout.Token);
-                    response.EnsureSuccessStatusCode();
-                    return await response.Content.ReadAsStringAsync(cancellationToken);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    lastError = ex;
-                    if (attempt < 2)
-                    {
-                        await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken);
-                    }
+                    await Task.Delay(TimeSpan.FromMilliseconds(500), cancellationToken);
                 }
             }
         }

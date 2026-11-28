@@ -6,4 +6,5 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <ItemGroup><InternalsVisibleTo Include="Hanabi.Updater.Core.Tests" /></ItemGroup>
 </Project>
