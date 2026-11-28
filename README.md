@@ -9,7 +9,8 @@
 [![Releases](https://img.shields.io/badge/Releases-GitHub-orange?style=for-the-badge&logo=github)](https://github.com/buaoyezz/Hanabi-Download-Manager-X/releases)
 [![Docs](https://img.shields.io/badge/Docs-Menu-7c3aed?style=for-the-badge)](docs/Menu.md)
 [![Homepage](https://img.shields.io/badge/Homepage-zzbuaoye.net-blue?style=for-the-badge)](https://zzbuaoye.net)
-[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-社区支持-orange)](https://linux.do/)
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-Community Support-orange)](https://linux.do/)
+
 English | [中文](README_CN.md)
 
 </div>
