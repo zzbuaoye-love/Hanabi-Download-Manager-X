@@ -110,7 +110,7 @@ This project is dual-licensed:
 > + As long as you use the provided MIT-licensed plugin APIs<br>You are free to develop open-source or closed-source plugins<br>They are `not affected` by the viral requirements of GPLv3
 
 Copyright © 2026 [ZZBuAoYe](https://zzbuaoye.net)
-
+Community @ [LinuxDo](https://linux.do)
 ### Browser extension pairing
 
 Windows pairs the extension automatically when Hanabi starts. Update the desktop app and extension together. The in-app updater checks the package SHA-256 against the official GitHub release, including when installing a previously downloaded ZIP.
